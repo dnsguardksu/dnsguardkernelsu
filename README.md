@@ -44,8 +44,8 @@ A KernelSU Next module that encrypts every DNS query on the phone.
 All of these can be switched in the panel's **Settings** tab.
 - **Speed up sites you visit often** (on): the address of a site visited before is returned at once and
   refreshed in the background. Addresses older than 12 hours are not used.
-- **Ask a backup when replies are slow** (on): if the server in use does not answer within 0.25 to 0.8 seconds,
-  the same question also goes to a backup. Both servers see that query.
+- **Ask a backup when replies are slow** (on): if the server in use is slow, the same question also goes to
+  a backup. The wait is a quarter of a second on fast links and a few seconds on 2G. Both servers see that query.
 - **Open home devices by name** (off): names ending in `.lan` and `.home.arpa` are looked up unencrypted on the
   router of your current Wi-Fi, never on mobile data. All other names stay encrypted.
 - **Keep an event log** (on): turning it off deletes old entries and log files and writes no new ones.

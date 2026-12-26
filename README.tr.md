@@ -43,8 +43,8 @@ Telefondaki bütün DNS sorgularını şifreleyen KernelSU Next modülü.
 Hepsi panelin **Ayarlar** sekmesinde açılıp kapanır.
 - **Sık girilen siteleri hızlandır** (açık): Daha önce girilen sitenin adresi bekletmeden verilir, yenisi arka
   planda alınır. En çok 12 saatlik adres kullanılır.
-- **Yavaş yanıtta yedeğe de sor** (açık): Kullanılan sunucu 0,25 ile 0,8 saniye içinde yanıt vermezse aynı
-  soru yedeğe de gider. O sorguyu iki sunucu da görür.
+- **Yavaş yanıtta yedeğe de sor** (açık): Kullanılan sunucu gecikirse aynı soru yedeğe de gider. Bekleme
+  hızlı hatta çeyrek saniye, 2G'de birkaç saniyedir. O sorguyu iki sunucu da görür.
 - **Ev cihazlarını adıyla aç** (kapalı): `.lan` ve `.home.arpa` ile biten adlar, bağlı olduğun Wi-Fi'nin
   modemine şifresiz sorulur. Mobil veride hiç sorulmaz. Diğer bütün adlar şifreli gitmeye devam eder.
 - **Olayları kaydet** (açık): Kapatınca eski kayıtlar ve günlük dosyaları silinir, yenisi yazılmaz.
