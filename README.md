@@ -8,7 +8,7 @@ A KernelSU Next module that encrypts every DNS query on the phone.
 
 > **Compatibility:** 64-bit ARM only. On other phones and ROMs the installer shows a warning but does not stop;
 > the module has not been tested there. Automated tests run in a virtual machine that boots the kernel and
-> network tools of the ROM above. Reports from real phones are welcome in Issues.
+> network tools of one ROM (Infinity X 4.3, Android 17, POCO X7 Pro). Reports from real phones are welcome in Issues.
 
 ## Install
 1. If you use another module that manages DNS (such as AdGuardHome), disable it.
@@ -28,8 +28,12 @@ A KernelSU Next module that encrypts every DNS query on the phone.
 - **Encrypts DNS.** Queries go to the servers you chose over HTTPS. Unencrypted DNS cannot leave the phone.
 - **Switches servers when one fails.** The fastest server is used. If it does not answer, the same query goes
   to the next one at once. It is used again when it recovers.
-- **Blocks internet access instead of leaking.** If none of your servers can be reached, internet access is
-  blocked until one responds. You can choose to block only DNS instead.
+- **Blocks the internet instead of leaking.** If none of your servers can be reached for about 20 seconds,
+  internet access is blocked until one of them responds. You can choose to block only DNS instead. Unencrypted
+  DNS cannot get out during the wait either; it is there so that switching between 5G, 4G, 3G and 2G does not
+  cut your connections.
+- **Adapts to mobile networks.** Reconnects at once when the network type or IP address changes, and waits
+  longer on slow links such as 2G.
 - **Requires DNSSEC.** The server validates signatures. The module regularly checks that it does and does not
   use a server that fails the check.
 - **Protects your home network.** Website names cannot point at local devices such as your router or cameras
@@ -99,7 +103,7 @@ Type `dnsguard` in a root terminal to list all commands.
 
 ## Building from source
 `bash build.sh` downloads dnscrypt-proxy 2.1.22, applies the patch and produces `DNSGuard.zip`. Git, Go 1.27 and
-zip are enough. With the same Go version (1.27.5 for v1.0.0) the result is byte-for-byte identical to the release.
+zip are enough. With the same Go version (1.27.5 for v1.0.1) the result is byte-for-byte identical to the release.
 
 | Folder | Contents |
 |---|---|

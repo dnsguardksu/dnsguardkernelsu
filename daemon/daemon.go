@@ -16,13 +16,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
 
-const version = "1.0.0"
+const version = "1.0.1"
 
 func itoa(n int) string { return strconv.Itoa(n) }
 
@@ -111,6 +112,13 @@ type Daemon struct {
 	kick     chan struct{}
 	lockNote bool
 	quiet    time.Time // bilerek yeniden başlatma sürüyor: kısa kilidi olay olarak yazma
+	grace    time.Time // sunuculara ulaşılamıyor ama bağlantı oturuyor olabilir: bu ana kadar kilitleme
+	lostAt   time.Time // sunuculara ulaşılamayan dönemin başı
+	lostSaid bool
+	downAt   map[string]time.Time // yanıt vermeyen sunucular; olayı birkaç saniye sonra yazılır
+	downSaid map[string]bool
+	inUse    string    // olaylara yazılmış son etkin sunucu
+	inUseAt  time.Time // etkin sunucunun son değiştiği an
 	expected bool      // proxy'yi bilerek yeniden başlatıyoruz
 	logf     *os.File
 	router   string // LocalNames açıkken: bağlı olunan Wi-Fi'nin modemi
@@ -181,6 +189,15 @@ func (d *Daemon) applyKeepEvents() {
 	}
 }
 
+// Şebeke türü değişirken (5G, 4G, 3G, 2G) bağlantı birkaç saniye susar. DNS yönlendirmesi ve DoH engelleri
+// bu sırada yerinde durduğu için sorgu sızmaz; hemen kilitlemek yalnızca uygulamaların bağlantılarını koparır
+// ve Android'in ağı "internetsiz" saymasına yol açar. Kesinti sürerse kill-switch devreye girer.
+const (
+	graceLost    = 10 * time.Second // yoklamaların süresiyle birlikte ilk yanıtsız sorgudan sonra 15-25 sn
+	graceNetwork = 20 * time.Second // yeni ağa bağlanınca
+	sayAfter     = 4 * time.Second  // bundan kısa aksaklıklar olaylara yazılmaz
+)
+
 func (d *Daemon) poke() {
 	select {
 	case d.kick <- struct{}{}:
@@ -200,6 +217,9 @@ func (d *Daemon) desired(now time.Time) Mode {
 	case d.mode == ModeOpen && d.net != "" && now.Before(d.quiet):
 		// Ayar değişti, proxy yeniden başlıyor: DNS yönlendirmesi yerinde olduğu için sızıntı olmaz,
 		// açık bağlantıları birkaç saniyeliğine koparmaya da gerek yok.
+		return ModeOpen
+	case d.mode == ModeOpen && d.pid != 0 && (d.net == "" || now.Before(d.grace)):
+		// Ağ hiç yoksa korunacak bir şey de yok; varsa kısa bir süre bağlantının oturması beklenir.
 		return ModeOpen
 	default:
 		return ModeLocked
@@ -230,6 +250,9 @@ func (d *Daemon) reconcile(force bool) {
 		d.mode, d.since = want, time.Now()
 	}
 	active, net := d.state.Active, d.net
+	if want == ModeOpen && active != "" {
+		d.inUse = active
+	}
 	quiet := time.Now().Before(d.quiet)
 	d.mu.Unlock()
 	if err != nil {
@@ -242,9 +265,10 @@ func (d *Daemon) reconcile(force bool) {
 	case ModeOpen:
 		d.event("good", "ev_open", label(active))
 		d.clearLockNote()
+		go revalidate()
 	case ModeLocked:
 		switch {
-		case quiet:
+		case quiet || was == "": // bilerek yeniden başlatma ya da servis açılışı
 		case net == "":
 			d.event("warn", "ev_lock_nonet")
 		case cfg.KillSwitch == "dns":
@@ -281,22 +305,108 @@ func (d *Daemon) onState(st ProxyState) {
 	if resumed {
 		d.event("good", "ev_portal_done")
 	}
-	for _, s := range st.Servers {
-		for _, o := range old.Servers {
-			if o.Name != s.Name {
-				continue
-			}
-			if o.Up && !s.Up {
-				d.event("warn", "ev_down", label(s.Name), reasonOf(s.Reason))
-			} else if !o.Up && s.Up && o.Reason != "" {
-				d.event("good", "ev_up", label(s.Name), s.RTT)
-			}
+	d.follow(old, st)
+	d.reconcile(false)
+}
+
+// follow, durum değişimlerini olaylara çevirir. Bütün sunucular birden susarsa sorun sunucularda değil
+// bağlantıdadır: üç ayrı uyarı yerine tek satır yazılır, kısa aksaklıklar hiç yazılmaz.
+func (d *Daemon) follow(old, st ProxyState) {
+	now := time.Now()
+	type ev struct {
+		level, code string
+		a           []any
+	}
+	var out []ev
+	d.mu.Lock()
+	if old.Healthy && !st.Healthy && !d.expected {
+		d.lostAt, d.lostSaid = now, false
+		if now.After(d.grace) {
+			d.grace = now.Add(graceLost)
 		}
 	}
-	if old.Active != "" && st.Active != "" && old.Active != st.Active {
-		d.event("info", "ev_switch", label(old.Active), label(st.Active))
+	back := st.Healthy && !d.lostAt.IsZero()
+	long := back && now.Sub(d.lostAt) > 3*time.Second
+	if back {
+		if d.lostSaid && d.mode == ModeOpen {
+			out = append(out, ev{"good", "ev_back", nil})
+		}
+		d.lostAt, d.lostSaid = time.Time{}, false
 	}
-	d.reconcile(false)
+	if old.Active != st.Active {
+		d.inUseAt = now
+	}
+	if !slices.ContainsFunc(st.Servers, func(s ServerState) bool { return s.Up }) {
+		clear(d.downAt) // kesinti genel: tek tek sunuculara yazma
+	}
+	for _, s := range st.Servers {
+		switch {
+		case s.Up:
+			if d.downSaid[s.Name] {
+				out = append(out, ev{"good", "ev_up", []any{label(s.Name), s.RTT}})
+			}
+			delete(d.downAt, s.Name)
+			delete(d.downSaid, s.Name)
+		case s.Reason != "" && d.downAt[s.Name].IsZero() && st.Healthy:
+			d.downAt[s.Name] = now
+		}
+	}
+	d.mu.Unlock()
+	for _, e := range out {
+		d.event(e.level, e.code, e.a...)
+	}
+	if long {
+		go revalidate()
+	}
+}
+
+// sayDown, birkaç saniyedir süren arızaları ve sunucu değişimini olaylara yazar.
+func (d *Daemon) sayDown() {
+	now := time.Now()
+	var names []string
+	var why []M
+	from, to, lost := "", "", false
+	d.mu.Lock()
+	if anyUp := slices.ContainsFunc(d.state.Servers, func(s ServerState) bool { return s.Up }); anyUp {
+		for _, s := range d.state.Servers {
+			if at := d.downAt[s.Name]; !at.IsZero() && !d.downSaid[s.Name] && now.Sub(at) > sayAfter {
+				d.downSaid[s.Name] = true
+				names, why = append(names, label(s.Name)), append(why, reasonOf(s.Reason))
+			}
+			if s.Up && s.Name == d.state.Active && s.Name != d.inUse && now.Sub(d.inUseAt) > sayAfter {
+				from, to = d.inUse, s.Name
+				d.inUse = s.Name
+			}
+		}
+	} else if !d.lostAt.IsZero() && !d.lostSaid && d.net != "" && d.mode == ModeOpen && now.Sub(d.lostAt) > sayAfter {
+		d.lostSaid, lost = true, true
+	}
+	d.mu.Unlock()
+	for i := range names {
+		d.event("warn", "ev_down", names[i], why[i])
+	}
+	if from != "" {
+		d.event("info", "ev_switch", label(from), label(to))
+	}
+	if lost {
+		d.event("warn", "ev_lost")
+	}
+}
+
+var lastRevalidate atomic.Int64
+
+// revalidate, Android'e ağı yeniden denetletir. Yoksa bir kez "internet yok" dediği ağı, bağlantı düzelse
+// bile dakikalarca öyle sayar ve uygulamalar çevrimdışı kalır.
+func revalidate() {
+	if _, err := os.Stat("/system/bin/cmd"); err != nil {
+		return
+	}
+	now := time.Now().Unix()
+	if last := lastRevalidate.Load(); now-last < 5 || !lastRevalidate.CompareAndSwap(last, now) {
+		return
+	}
+	time.Sleep(300 * time.Millisecond) // güvenlik duvarı kuralları yerleşsin
+	run("", "/system/bin/cmd", "connectivity", "reevaluate")
 }
 
 func caDirs() string {
@@ -334,6 +444,9 @@ func (d *Daemon) superviseProxy(ctx context.Context) {
 		for i := range d.state.Servers {
 			d.state.Servers[i].Up, d.state.Servers[i].Reason = false, ""
 		}
+		clear(d.downAt)
+		clear(d.downSaid)
+		d.lostAt = time.Time{}
 		off = d.off
 		expected := d.expected || off
 		d.expected = false
@@ -444,10 +557,20 @@ func networkID() string {
 	return strings.Join(out, " ")
 }
 
+func addedOnly(was, now string) bool {
+	have := strings.Fields(now)
+	for _, a := range strings.Fields(was) {
+		if !slices.Contains(have, a) {
+			return false
+		}
+	}
+	return true
+}
+
 // watchNetwork, çekirdekten adres/yönlendirme olaylarını dinler.
 func (d *Daemon) watchNetwork(ctx context.Context) {
 	groups := uint32(0)
-	for _, g := range []int{unix.RTNLGRP_LINK, unix.RTNLGRP_IPV4_IFADDR, unix.RTNLGRP_IPV6_IFADDR, unix.RTNLGRP_IPV4_RULE, unix.RTNLGRP_IPV4_ROUTE, unix.RTNLGRP_IPV6_ROUTE} {
+	for _, g := range []int{unix.RTNLGRP_LINK, unix.RTNLGRP_IPV4_IFADDR, unix.RTNLGRP_IPV6_IFADDR, unix.RTNLGRP_IPV4_RULE, unix.RTNLGRP_IPV6_RULE, unix.RTNLGRP_IPV4_ROUTE, unix.RTNLGRP_IPV6_ROUTE} {
 		groups |= 1 << (g - 1)
 	}
 	changed := make(chan struct{}, 1)
@@ -485,17 +608,31 @@ func (d *Daemon) watchNetwork(ctx context.Context) {
 		}
 		id := networkID()
 		d.mu.Lock()
-		same := id == d.net
+		was := d.net
 		d.net = id
-		d.mu.Unlock()
-		if !same {
-			if id != "" {
-				d.event("info", "ev_network")
-			}
-			d.signalProxy(syscall.SIGUSR1)
-			d.updateRouter()
-			d.poke()
+		healthy := d.state.Healthy
+		if id != was && id != "" {
+			d.grace = time.Now().Add(graceNetwork)
 		}
+		d.mu.Unlock()
+		switch {
+		case id == "" && was == "":
+			continue
+		case id == was:
+			if !healthy { // adres aynı ama şebekede bir şey oldu: beklemeden yeniden dene
+				d.signalProxy(syscall.SIGUSR2)
+			}
+			continue
+		case id == "":
+			// Ağ gitti. Bağlantıları sıfırlamak yeni ağ gelince yapılır.
+		case was != "" && addedOnly(was, id):
+			d.signalProxy(syscall.SIGUSR2) // IPv4'ün yanına IPv6 geldi (ya da tersi): kurulu bağlantılar geçerli
+		default:
+			d.event("info", "ev_network")
+			d.signalProxy(syscall.SIGUSR1)
+		}
+		d.updateRouter()
+		d.poke()
 	}
 }
 
@@ -581,6 +718,7 @@ func (d *Daemon) tick(n int) {
 	if off {
 		return
 	}
+	d.sayDown()
 	full := n%30 == 0 // dakikada bir tam denetim; arada yalnızca tablo boyutu değiştiyse
 	if (full || d.fw.Suspicious()) && !d.fw.Intact(mode) {
 		d.mu.Lock()
@@ -836,7 +974,7 @@ func runDaemon(p Paths) error {
 		return errAlreadyRunning
 	}
 	os.WriteFile("/proc/self/oom_score_adj", []byte("-1000"), 0)
-	d := &Daemon{p: p, fw: newFirewall(), kick: make(chan struct{}, 1), since: time.Now(), net: networkID()}
+	d := &Daemon{p: p, fw: newFirewall(), kick: make(chan struct{}, 1), since: time.Now(), net: networkID(), downAt: map[string]time.Time{}, downSaid: map[string]bool{}}
 	cfg, cerr := loadConfig(p)
 	d.cfg = cfg
 	d.applyKeepEvents()

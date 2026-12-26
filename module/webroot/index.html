@@ -185,7 +185,7 @@ tr:{tabStatus:'Durum',tabServers:'Sunucular',tabSettings:'Ayarlar',tabLang:'Dil'
  groups:{plain:['Filtresiz'],malware:['Zararlı site engelleyenler'],ads:['Reklam engelleyenler'],family:['Aile koruması','Google\'da güvenli aramayı da zorunlu kılar'],custom:['Senin eklediklerin']},
  speedStart:'Sunucuların hızını ölç',speedAgain:'Yeniden ölç',speedRun:'Ölçülüyor…',speedNote:'Seçmediklerin dahil hepsini ölçer, birkaç saniye sürer. Sonuç şu anki bağlantına göredir.',speedBest:'En hızlısı {0}, {1} ms',fastest:'en hızlı',
  pickSave:'Seçimi kaydet ({0})',pickSaved:'Kaydedildi, sunuculara bağlanılıyor',pickMax:'En fazla {0} sunucu seçebilirsin',pickMin:'En az bir sunucu seçili kalmalı',
- ks:'Sunuculara ulaşılamazsa',ksNote:'Sızıntı olmaması için neyin kapatılacağını seç',ksNet:'İnterneti kapat',ksDns:'Sadece DNS\'i kapat',
+ ks:'Sunuculara ulaşılamazsa',ksNote:'Yaklaşık 20 saniye yanıt alınamazsa neyin kapatılacağını seç',ksNet:'İnterneti kapat',ksDns:'Sadece DNS\'i kapat',
  doh:'Uygulamalar korumayı atlamasın',dohNote:'Chrome ve Firefox gibi uygulamaların kendi DNS\'ini kullanmasını engeller',
  ntf:'Bildirimler',ntfNote:'İnternet kapatılınca haber ver',pm:'Duraklatma süresi',pmNote:'Wi-Fi girişi için',min:'{0} dakika',
  rebTitle:'Yerel ağ koruması',rebNote:'Bir sitenin ev ağındaki modem, kamera gibi cihazlara gizlice ulaşmasını engeller (DNS rebinding). Plex ya da kendi NAS\'ın çalışmıyorsa adını buraya yaz, her satıra bir tane.',
@@ -222,7 +222,7 @@ en:{tabStatus:'Status',tabServers:'Servers',tabSettings:'Settings',tabLang:'Lang
  groups:{plain:['Unfiltered'],malware:['Block malicious sites'],ads:['Block ads'],family:['Family protection','Also enforces safe search on Google'],custom:['Added by you']},
  speedStart:'Measure server speed',speedAgain:'Measure again',speedRun:'Measuring…',speedNote:'Measures every server, including those not selected. Takes a few seconds. The result depends on your current connection.',speedBest:'Fastest: {0}, {1} ms',fastest:'fastest',
  pickSave:'Save selection ({0})',pickSaved:'Saved, connecting to the servers',pickMax:'You can select up to {0} servers',pickMin:'At least one server must stay selected',
- ks:'If no server is reachable',ksNote:'Choose what to block to prevent leaks',ksNet:'Block internet',ksDns:'Block DNS only',
+ ks:'If no server is reachable',ksNote:'Choose what to block after about 20 seconds without an answer',ksNet:'Block internet',ksDns:'Block DNS only',
  doh:'Stop apps bypassing protection',dohNote:'Keeps apps such as Chrome and Firefox from using their own DNS',
  ntf:'Notifications',ntfNote:'Tell me when internet access is blocked',pm:'Pause length',pmNote:'For Wi-Fi sign-in',min:'{0} minutes',
  rebTitle:'Local network protection',rebNote:'Stops websites from secretly reaching devices on your home network, such as your router or cameras (DNS rebinding). If Plex or your own NAS does not work, add its name here, one per line.',
@@ -264,8 +264,8 @@ function render(s){
   last=s;$('ver').textContent='v'+s.version;
   const act=s.servers.find(x=>x.name===s.active),dns=s.config.kill_switch==='dns',fresh=Date.now()/1000-s.since<8;
   const waiting=s.mode==='locked'&&s.network&&(fresh||s.servers.every(x=>!x.reason&&!x.up))||s.mode==='open'&&!s.active;
-  document.body.dataset.mode=waiting?'':s.mode;
-  const T=s.mode==='open'&&!waiting?t('open',act?act.label:s.active):s.mode==='paused'?t('paused',clock(s.pause_left)):s.mode==='off'?t('off'):!s.network?t('nonet'):waiting?t('switching'):t(dns?'lockedDns':'locked');
+  document.body.dataset.mode=waiting||!s.network&&s.mode==='open'?'':s.mode;
+  const T=!s.network&&(s.mode==='open'||s.mode==='locked')?t('nonet'):s.mode==='open'&&!waiting?t('open',act?act.label:s.active):s.mode==='paused'?t('paused',clock(s.pause_left)):s.mode==='off'?t('off'):waiting?t('switching'):t(dns?'lockedDns':'locked');
   $('title').textContent=T[0];$('sub').textContent=T[1];
   const hint=s.clock_hint?t('hintClock'):!s.firewall_ok&&s.mode!=='off'?t('hintFw'):s.mode==='locked'&&s.network&&!waiting?t('hintPortal'):'';
   $('hint').hidden=!hint;$('hint').textContent=hint;

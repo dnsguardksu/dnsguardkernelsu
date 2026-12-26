@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -69,6 +70,7 @@ type st struct {
 	Lang    string `json:"lang"`
 	Healthy bool   `json:"-"`
 	Active  string `json:"active"`
+	Network string `json:"network"`
 	Rebind  int    `json:"rebind_blocked"`
 	Config  struct {
 		Keep bool `json:"keep_events"`
@@ -87,12 +89,38 @@ type st struct {
 	Events []struct{ Time, Level, Text string } `json:"events"`
 }
 
-func status() (s st) {
-	c := exec.Command(BIN, "status", "--json")
-	time.AfterFunc(10*time.Second, func() { c.Process.Kill() })
-	o, _ := c.Output()
-	json.Unmarshal(o, &s)
-	return
+func status() (s st) { // denetim soketinden: sık sorulduğu için süreç başlatmadan
+	c, err := net.DialTimeout("unix", "/data/adb/dnsguard/run/ctl.sock", 2*time.Second)
+	if err != nil {
+		return
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(10 * time.Second))
+	c.Write([]byte(`{"cmd":"status"}` + "\n"))
+	var r struct{ Data st }
+	json.NewDecoder(c).Decode(&r)
+	return r.Data
+}
+
+// webFast, web()'in süreç başlatmayan hali: yalnızca bu iş parçacığının uid'i değişir.
+func webFast(uid int, to time.Duration) bool {
+	res := make(chan bool)
+	go func() {
+		runtime.LockOSThread() // bırakılmaz: iş parçacığı goroutine ile birlikte biter
+		syscall.RawSyscall(unix.SYS_SETRESUID, uintptr(uid), uintptr(uid), uintptr(uid))
+		fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+		if err != nil {
+			res <- false
+			return
+		}
+		defer unix.Close(fd)
+		unix.Connect(fd, &unix.SockaddrInet4{Port: 443, Addr: netip.MustParseAddr(WEB).As4()})
+		p := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}
+		n, _ := unix.Poll(p, int(to.Milliseconds()))
+		e, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_ERROR)
+		res <- n == 1 && err == nil && e == 0
+	}()
+	return <-res
 }
 func wait(what string, max time.Duration, f func() bool) time.Duration {
 	t := time.Now()
@@ -320,6 +348,9 @@ func setup() {
 	for _, t := range strings.Fields("timeout mkdir ln sleep cat rm grep getprop sed ls pgrep uname setsid ps touch chmod head basename") { // Android'de toybox bağlantıları
 		os.Symlink("toybox", "/system/bin/"+t)
 	}
+	os.WriteFile("/system/bin/cmd", []byte("#!/system/bin/sh\necho \"$@\" >> /tmp/cmd.log\n"), 0o755)
+	os.WriteFile("/tmp/cmd.log", nil, 0o666)
+	os.Chmod("/tmp/cmd.log", 0o666)
 	b, _ := os.ReadFile("/proc/cmdline")
 	for _, f := range strings.Fields(string(b)) {
 		if v, ok := strings.CutPrefix(f, "epoch="); ok {
@@ -388,6 +419,31 @@ func main() {
 			t, _ := strconv.Atoi(os.Args[5])
 			rc, ips, _, err := digAt(os.Args[2], os.Args[3], os.Args[4], uint16(t), 5*time.Second)
 			fmt.Println(rc, ips, err)
+		case "netem":
+			ms, _ := strconv.Atoi(os.Args[3])
+			loss, _ := strconv.Atoi(os.Args[4])
+			kbit, _ := strconv.Atoi(os.Args[5])
+			if err := netemSet(os.Args[2], time.Duration(ms)*time.Millisecond, loss, kbit); err != nil {
+				fmt.Println(err)
+			}
+		case "longstream": // sohbet uygulaması gibi: saniyede bir küçük paket, uzun sabır
+			c, err := net.Dial("tcp4", WEB+":443")
+			if err != nil {
+				fmt.Println("ERR", err)
+				return
+			}
+			b := make([]byte, 8)
+			for {
+				c.SetDeadline(time.Now().Add(60 * time.Second))
+				if _, err = c.Write([]byte("ping")); err == nil {
+					_, err = c.Read(b)
+				}
+				if err != nil {
+					fmt.Println("KESİLDİ", err)
+					return
+				}
+				time.Sleep(time.Second)
+			}
 		case "stream": // açık TCP bağlantısı: kesilince biter
 			c, err := net.Dial("tcp4", WEB+":443")
 			if err != nil {
@@ -419,7 +475,20 @@ func main() {
 		syscall.Reboot(syscall.LINUX_REBOOT_CMD_POWER_OFF)
 	}()
 	fmt.Println("\n######## DNSGuard VM testi:", sh("toybox uname -r"), "|", sh("iptables -V"))
-	scenarios()
+	if strings.Contains(sh("cat /proc/cmdline"), "only=mobile") {
+		script("post-fs-data.sh")
+		script("service.sh")
+		check(wait("open", 25*time.Second, isMode("open")) >= 0, "Koruma etkinleşti", servers())
+		sh(BIN + " set language tr")
+		if strings.Contains(sh("cat /proc/cmdline"), "only=mobile-cold") {
+			cold()
+		} else {
+			mobile()
+		}
+		logs()
+	} else {
+		scenarios()
+	}
 	fmt.Printf("\n######## SONUÇ: %d geçti, %d kaldı\n", passes, fails)
 }
 

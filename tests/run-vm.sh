@@ -1,6 +1,6 @@
 #!/bin/bash
 # Teslim edilecek zip'in kendisini sınar.
-# Kullanım: R=... VM=... KERNEL=... tests/run-vm.sh [mksh|ash]
+# Kullanım: R=... VM=... KERNEL=... tests/run-vm.sh [mksh|ash] [mobile]   (mobile: yalnızca mobil şebeke koşulları)
 set -e
 P=$(cd "$(dirname "$0")/.." && pwd)
 R=${R:?dnscrypt-proxy 2.1.22 kaynak ağacı (vendor klasörü için)}
@@ -16,4 +16,4 @@ mkdir -p $VM/rdt/data/adb/modules/dnsguard; unzip -q ${ZIP:-$P/DNSGuard.zip} -d 
 [ -f $VM/busybox ] && cp $VM/busybox $VM/rdt/busybox && chmod 755 $VM/rdt/busybox
 rm -rf zz_mock zz_vmtest
 (cd $VM/rdt && find . | cpio -o -H newc --quiet | gzip -1 > ../rdt.gz)
-timeout ${T:-900} qemu-system-aarch64 -M virt,gic-version=3 -cpu max,pauth-impdef=on -smp 2 -m 3072 -nographic -no-reboot -kernel $KERNEL -initrd $VM/rdt.gz -append "console=ttyAMA0 panic=5 rdinit=/init loglevel=3 epoch=$(date +%s) shell=$S" 2>&1 | grep --line-buffered -v "linker: Warning" > /tmp/vm.log
+timeout ${T:-900} qemu-system-aarch64 -M virt,gic-version=3 -cpu max,pauth-impdef=on -smp 2 -m 3072 -nographic -no-reboot -kernel $KERNEL -initrd $VM/rdt.gz -append "console=ttyAMA0 panic=5 rdinit=/init loglevel=3 epoch=$(date +%s) shell=$S only=${2:-all}" 2>&1 | grep --line-buffered -v "linker: Warning" > ${LOG:-/tmp/vm.log}

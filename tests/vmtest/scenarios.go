@@ -209,8 +209,8 @@ func scenarios() {
 		set(n, "reset")
 	}
 	go dig("trigger.example.com", 1)
-	d = wait("locked", 12*time.Second, isMode("locked"))
-	check(d >= 0, "Kilitlendi", ms(d))
+	d = wait("locked", 25*time.Second, isMode("locked"))
+	check(d >= 0 && d > 5*time.Second, "Kısa bir beklemeden sonra kilitlendi", ms(d))
 	tl := time.Now()
 	stream.Wait()
 	check(strings.HasPrefix(so.String(), "KESİLDİ"), "Açık bağlantı da kesildi", ms(time.Since(tl)))
@@ -285,7 +285,8 @@ func scenarios() {
 	sh("ip link set wlan0 down; ip link set rmnet0 down")
 	defaultNet("")
 	time.Sleep(1500 * time.Millisecond)
-	check(status().Mode == "locked", "Uçak kipi: kilitli")
+	_, ips, _, _ = digAt("udp4", "8.8.8.8:53", "airplane.example.com", 1, time.Second)
+	check(status().Network == "" && len(ips) == 0, "Uçak kipi: ağ yok, DNS yanıtı yok")
 	sh("ip link set wlan0 up; sleep 0.2; ip route add 192.168.1.0/24 dev wlan0 table 1021; ip route add default via 192.168.1.1 dev wlan0 table 1021; ip -6 addr add 2001:db8:1::50/64 dev wlan0 nodad; ip -6 route add 2001:db8:1::/64 dev wlan0 table 1021; ip -6 route add default via 2001:db8:1::1 dev wlan0 table 1021")
 	defaultNet("1021")
 	d = wait("open", 20*time.Second, isMode("open"))
@@ -329,7 +330,7 @@ func scenarios() {
 		set(n, "drop")
 	}
 	syscall.Kill(status().PID, syscall.SIGUSR1)
-	wait("locked", 20*time.Second, isMode("locked"))
+	wait("locked", 45*time.Second, isMode("locked"))
 	check(cx("tcp4", WEB+":443") != "CONNECTED", "Kilitliyken hotspot istemcisi de çıkamıyor")
 	script("action.sh")
 	pstart := time.Now()
@@ -520,7 +521,10 @@ func scenarios() {
 	check(len(seen) == 0, "Bu sırada şifresiz paket yok", seen)
 	sh("ip link set rmnet0 up; sleep 0.2; ip route add 10.20.0.0/24 dev rmnet0 table 1022; ip route add default via 10.20.0.1 dev rmnet0 table 1022; ip link set wlan0 down")
 	defaultNet("1022")
-	wait("mobil", 20*time.Second, func() bool { _, ips, _, _ := dig(fmt.Sprint("m", time.Now().UnixNano(), ".example.com"), 1); return len(ips) == 1 && status().Mode == "open" })
+	wait("mobil", 20*time.Second, func() bool {
+		_, ips, _, _ := dig(fmt.Sprint("m", time.Now().UnixNano(), ".example.com"), 1)
+		return len(ips) == 1 && status().Mode == "open"
+	})
 	time.Sleep(time.Second)
 	t = time.Now()
 	rc, ips, _, err = dig("nas.lan", 1)
@@ -557,7 +561,7 @@ func scenarios() {
 		set(n, "reset")
 	}
 	syscall.Kill(status().PID, syscall.SIGUSR1)
-	wait("locked", 20*time.Second, isMode("locked"))
+	wait("locked", 45*time.Second, isMode("locked"))
 	check(web(10123) && app(10123, "connect", "tcp4", "8.8.8.8:853") != "CONNECTED", "İnternet açık, düz DNS yine kapalı")
 	for _, n := range []string{"cloudflare", "quad9", "adguard"} {
 		set(n, "ok")

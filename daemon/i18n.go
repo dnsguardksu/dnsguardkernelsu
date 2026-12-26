@@ -137,6 +137,8 @@ var texts = map[string][2]string{
 	"ev_resumed":     {"Duraklatma bitirildi", "Pause ended"},
 	"ev_down":        {"%s kullanılamıyor: %s", "%s is unavailable: %s"},
 	"ev_up":          {"%s yeniden çalışıyor (%.0f ms)", "%s is working again (%.0f ms)"},
+	"ev_lost":        {"Bağlantı yanıt vermiyor, yeniden deneniyor", "The connection is not responding, trying again"},
+	"ev_back":        {"Bağlantı geri geldi", "The connection is back"},
 	"ev_switch":      {"%s yerine artık %s kullanılıyor", "Switched from %s to %s"},
 	"ev_network":     {"Ağ değişti, sunuculara yeniden bağlanılıyor", "Network changed, reconnecting to the servers"},
 	"ev_fw_error":    {"Güvenlik duvarı kuralları yüklenemedi: %v", "Could not load the firewall rules: %v"},

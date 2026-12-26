@@ -46,10 +46,10 @@ index 69bff22..94fcb5f 100644
  
 diff --git a/dnscrypt-proxy/failover.go b/dnscrypt-proxy/failover.go
 new file mode 100644
-index 0000000..5c392d0
+index 0000000..63a1f57
 --- /dev/null
 +++ b/dnscrypt-proxy/failover.go
-@@ -0,0 +1,831 @@
+@@ -0,0 +1,998 @@
 +package main
 +
 +// DNSGuard failover katmanı (lb_strategy = 'failover').
@@ -75,6 +75,7 @@ index 0000000..5c392d0
 +	"math/rand"
 +	"net"
 +	"net/http"
++	"net/http/httptrace"
 +	"net/url"
 +	"os"
 +	"os/signal"
@@ -94,7 +95,10 @@ index 0000000..5c392d0
 +const (
 +	failoverStateFDEnv   = "DNSGUARD_STATE_FD"
 +	failoverDialStagger  = 300 * time.Millisecond
++	failoverRedial       = 1500 * time.Millisecond // yanıtsız kalan bağlantı denemesini tazeleme aralığı
 +	failoverProbeTimeout = 5 * time.Second
++	failoverDarkTimeout  = 10 * time.Second // hiçbir sunucuya ulaşılamıyorken: 2G'de TLS el sıkışması uzun sürer
++	failoverDarkRetry    = 5 * time.Second  // hiçbir sunucuya ulaşılamıyorken en uzun bekleme
 +	failoverFlapWindow   = 10 * time.Minute
 +	failoverStaleAfter   = 75 * time.Second
 +	failoverCoolDown     = 15 * time.Second
@@ -131,6 +135,8 @@ index 0000000..5c392d0
 +	downSince time.Time
 +	fresh     bool      // yeni ağda ilk yoklama: eski ağdaki arıza kaydı geçersiz
 +	lastUse   time.Time // duvar saati: cihaz uykudayken de ilerler
++	warm      bool      // bu ağda kurulmuş, yakın zamanda yanıt vermiş bağlantı var
++	sessions  tls.ClientSessionCache
 +	queries   uint64
 +	failures  uint64
 +	flaps     []time.Time
@@ -148,6 +154,7 @@ index 0000000..5c392d0
 +	primary   *failoverServer // en hızlı sunucu; geçici olarak kapalı olabilir
 +	active    string
 +	lastQuery time.Time
++	remeasure time.Time // yavaşlama görülünce gecikmeleri en erken yeniden ölçme zamanı
 +	kick      chan struct{}
 +	netEpoch  uint64
 +	netCtx    context.Context
@@ -183,7 +190,7 @@ index 0000000..5c392d0
 +			return nil, fmt.Errorf("[%s]: the failover strategy only supports DoH servers", rs.name)
 +		}
 +		host, port := ExtractHostAndPort(rs.stamp.ProviderName, 443)
-+		s := &failoverServer{up: true}
++		s := &failoverServer{up: true, sessions: tls.NewLRUClientSessionCache(4)}
 +		list := cfg.Addresses[rs.name]
 +		if len(list) == 0 && rs.stamp.ServerAddrStr != "" {
 +			ip, _ := ExtractHostAndPort(rs.stamp.ServerAddrStr, 443)
@@ -221,6 +228,9 @@ index 0000000..5c392d0
 +	t := &http.Transport{
 +		DisableCompression: true,
 +		MaxIdleConns:       4,
++		// Bağlantı kurulurken gelen sorgular sıraya girer ve aynı bağlantıyı paylaşır. Yoksa her biri kendi
++		// TLS el sıkışmasını başlatır; 2G gibi yavaş hatlarda bu, hattı tamamen tıkar.
++		MaxConnsPerHost: 1,
 +		// Bağlantıyı ayakta tutmak için düzenli sinyal (TCP keepalive, HTTP/2 PING) gönderilmez: mobil
 +		// radyoyu boşuna uyandırır. Uzun süre kullanılmayan bağlantı kapatılır, gerekince yenisi kurulur.
 +		IdleConnTimeout:        failoverStaleAfter,
@@ -235,59 +245,92 @@ index 0000000..5c392d0
 +	return t
 +}
 +
-+// dialTLS races the addresses of a server, 300 ms apart, and returns the first completed TLS session.
-+// The last address that worked goes first.
++// dialTLS races the addresses of a server, 300 ms apart (more on slow links), and returns the first completed TLS session.
++// The last address that worked goes first. While nothing answers, a fresh attempt is made every 1.5 s:
++// waiting for the kernel's own SYN retransmissions (1, 3, 7 s...) would delay recovery after a short outage.
 +func (f *Failover) dialTLS(ctx context.Context, s *failoverServer) (net.Conn, error) {
 +	f.mu.Lock()
 +	addrs := slices.Clone(s.addrs)
 +	if i := slices.Index(addrs, s.addr); i > 0 {
 +		addrs[0], addrs[i] = addrs[i], addrs[0]
 +	}
++	timeout, stagger := f.probeTimeoutLocked(), failoverDialStagger
++	if !s.fresh { // yavaş hatta ikinci adresi, ilkinin yanıtı gelebilecek kadar beklet
++		stagger = min(max(time.Duration(1.5*s.rtt)*time.Millisecond, stagger), 2*time.Second)
++	}
 +	f.mu.Unlock()
-+	ctx, cancel := context.WithTimeout(ctx, failoverProbeTimeout)
++	ctx, cancel := context.WithTimeout(ctx, timeout)
 +	defer cancel()
 +	type result struct {
 +		conn *tls.Conn
 +		addr string
 +		err  error
 +	}
-+	results := make(chan result, len(addrs))
++	results := make(chan result, 32)
++	connected := make(chan struct{}, 32)
++	turn := make(chan struct{}, 1) // aynı anda tek TLS el sıkışması: 2G'de fazladan sertifika indirmek hattı tıkar
 +	dial := func(addr string) {
-+		d := tls.Dialer{
-+			NetDialer: &net.Dialer{KeepAlive: -1},
-+			Config:    &tls.Config{ServerName: s.info.HostName, RootCAs: f.rootCAs, MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}},
-+		}
-+		c, err := d.DialContext(ctx, "tcp", addr)
++		raw, err := (&net.Dialer{KeepAlive: -1}).DialContext(ctx, "tcp", addr)
 +		if err != nil {
 +			results <- result{nil, addr, err}
 +			return
 +		}
-+		results <- result{c.(*tls.Conn), addr, nil}
-+	}
-+	next, pending := 0, 0
-+	launch := func() {
-+		if next < len(addrs) {
-+			go dial(addrs[next])
-+			next++
-+			pending++
++		connected <- struct{}{}
++		select {
++		case turn <- struct{}{}:
++			defer func() { <-turn }()
++		case <-time.After(2 * failoverRedial): // öndeki takıldı
++		case <-ctx.Done():
++			raw.Close()
++			results <- result{nil, addr, ctx.Err()}
++			return
 +		}
++		c := tls.Client(raw, &tls.Config{ServerName: s.info.HostName, RootCAs: f.rootCAs, MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}, ClientSessionCache: s.sessions})
++		if err := c.HandshakeContext(ctx); err != nil {
++			raw.Close()
++			results <- result{nil, addr, err}
++			return
++		}
++		results <- result{c, addr, nil}
++	}
++	next, pending, failed := 0, 0, 0
++	launch := func() {
++		go dial(addrs[next%len(addrs)])
++		next++
++		pending++
++	}
++	delay := func() time.Duration {
++		if next < len(addrs) {
++			return stagger
++		}
++		return max(failoverRedial, stagger)
 +	}
 +	launch()
-+	timer := time.NewTimer(failoverDialStagger)
++	timer := time.NewTimer(delay())
 +	defer timer.Stop()
 +	var firstErr error
-+	for pending > 0 {
++	for {
 +		select {
 +		case <-timer.C:
-+			launch()
-+			timer.Reset(failoverDialStagger)
++			if next < cap(results) {
++				launch()
++			}
++			timer.Reset(delay())
++		case <-connected: // karşı taraf yanıt veriyor: yavaş hatta ikinci bir el sıkışmayla yük bindirme
++			timer.Reset(2 * failoverRedial)
 +		case r := <-results:
 +			pending--
 +			if r.err != nil {
 +				if firstErr == nil {
 +					firstErr = r.err
 +				}
-+				launch()
++				failed++
++				if failed >= len(addrs) && pending == 0 || ctx.Err() != nil {
++					return nil, firstErr // hiçbir adres açık değil ya da süre doldu
++				}
++				if next < len(addrs) {
++					launch()
++				}
 +				continue
 +			}
 +			f.mu.Lock()
@@ -305,7 +348,18 @@ index 0000000..5c392d0
 +			return r.conn, nil
 +		}
 +	}
-+	return nil, firstErr
++}
++
++// darkLocked: şu an hiçbir sunucu kullanılamıyor. Sorun büyük olasılıkla sunucularda değil, bağlantıda.
++func (f *Failover) darkLocked() bool {
++	return !slices.ContainsFunc(f.servers, func(s *failoverServer) bool { return s.up && s.rtt > 0 && !s.fresh })
++}
++
++func (f *Failover) probeTimeoutLocked() time.Duration {
++	if f.darkLocked() {
++		return failoverDarkTimeout
++	}
++	return failoverProbeTimeout
 +}
 +
 +func (f *Failover) post(s *failoverServer, body []byte, timeout time.Duration) ([]byte, error) {
@@ -314,6 +368,9 @@ index 0000000..5c392d0
 +	base := f.netCtx
 +	stale := wall.Sub(s.lastUse) > failoverStaleAfter
 +	s.lastUse = wall
++	if stale {
++		s.warm = false
++	}
 +	f.mu.Unlock()
 +	if stale { // uzun sessizlik ya da uyku: karşı tarafın çoktan kapattığı bağlantıda zaman kaybetme
 +		s.transport.Load().CloseIdleConnections()
@@ -329,12 +386,18 @@ index 0000000..5c392d0
 +	req.Header["User-Agent"] = []string{""}
 +	// Boş değer: Go bayat bir bağlantıda isteği kendisi yineler, başlık karşıya gönderilmez.
 +	req.Header["Idempotency-Key"] = []string{}
++	connected := false
++	req = req.WithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected = true }}))
 +	transport := s.transport.Load()
 +	resp, err := transport.RoundTrip(req)
 +	if err != nil {
++		f.mu.Lock()
++		s.warm = false
++		f.mu.Unlock()
 +		if cause := context.Cause(ctx); cause != nil && errors.Is(cause, context.DeadlineExceeded) {
-+			// Bağlantı sessizce kopmuş olabilir: sonraki deneme yeni bağlantıyla yapılsın.
-+			s.transport.CompareAndSwap(transport, f.newTransport(s))
++			if connected { // bağlantı sessizce kopmuş olabilir: sonraki deneme yenisiyle yapılsın
++				s.transport.CompareAndSwap(transport, f.newTransport(s))
++			} // değilse kurulmakta olan bağlantı sürer, sonraki deneme onu kullanır
 +			return nil, fmt.Errorf("timeout after %v", timeout)
 +		}
 +		return nil, err
@@ -353,6 +416,9 @@ index 0000000..5c392d0
 +	if len(data) < MinDNSPacketSize || len(data) > MaxDNSPacketSize {
 +		return nil, errors.New("invalid DNS response size")
 +	}
++	f.mu.Lock()
++	s.warm = base == f.netCtx
++	f.mu.Unlock()
 +	return data, nil
 +}
 +
@@ -375,7 +441,10 @@ index 0000000..5c392d0
 +func (f *Failover) check(s *failoverServer) (float64, error) {
 +	ask := func(q *dns.Msg) (*dns.Msg, time.Duration, error) {
 +		start := time.Now()
-+		data, err := f.post(s, q.Data, failoverProbeTimeout)
++		f.mu.Lock()
++		timeout := f.probeTimeoutLocked()
++		f.mu.Unlock()
++		data, err := f.post(s, q.Data, timeout)
 +		took := time.Since(start)
 +		if err != nil {
 +			return nil, 0, err
@@ -407,11 +476,22 @@ index 0000000..5c392d0
 +	return float64(took.Microseconds()) / 1000, nil
 +}
 +
++// warmLocked: sunucuya hazır bir bağlantı var, yeniden kurmak gerekmeyecek.
++func (s *failoverServer) warmLocked() bool {
++	return s.warm && time.Now().Round(0).Sub(s.lastUse) <= failoverStaleAfter
++}
++
++// attemptTimeout: hazır bağlantıda kısa, bağlantı yeniden kurulacaksa uzun. Bekleme süresini hedge kısaltır.
 +func (f *Failover) attemptTimeout(s *failoverServer) time.Duration {
 +	f.mu.Lock()
-+	rtt := s.rtt
-+	f.mu.Unlock()
-+	return min(max(time.Duration(6*rtt+800)*time.Millisecond, 1500*time.Millisecond), 4*time.Second)
++	defer f.mu.Unlock()
++	if !s.warmLocked() {
++		if f.cfg.Hedge {
++			return min(max(time.Duration(6*s.rtt+2000)*time.Millisecond, 5*time.Second), 8*time.Second)
++		}
++		return 3 * time.Second
++	}
++	return min(max(time.Duration(6*s.rtt+800)*time.Millisecond, 1500*time.Millisecond), 4*time.Second)
 +}
 +
 +// pickLocked returns the fastest usable server that has not been tried yet.
@@ -461,7 +541,30 @@ index 0000000..5c392d0
 +func (f *Failover) hedgeDelay(s *failoverServer) time.Duration {
 +	f.mu.Lock()
 +	defer f.mu.Unlock()
-+	return min(max(time.Duration(3*s.rtt+150)*time.Millisecond, 250*time.Millisecond), 800*time.Millisecond)
++	if !s.warmLocked() { // TCP + TLS + soru: en az üç gidiş dönüş ve radyonun uyanması
++		return min(max(time.Duration(5*s.rtt+350)*time.Millisecond, 500*time.Millisecond), 4*time.Second)
++	}
++	return min(max(time.Duration(3*s.rtt+150)*time.Millisecond, 250*time.Millisecond), 2*time.Second)
++}
++
++// slowdown: yanıt gecikti. Şebeke türü değişmiş olabilir; gecikmeleri yeniden ölç, yoksa eski ölçüme göre
++// beklemeye devam edip her sorguyu iki kez göndeririz.
++func (f *Failover) slowdown() {
++	now := time.Now()
++	f.mu.Lock()
++	due := now.After(f.remeasure)
++	if due {
++		f.remeasure = now.Add(time.Minute)
++		for _, s := range f.servers {
++			if s.up {
++				s.nextProbe = time.Time{}
++			}
++		}
++	}
++	f.mu.Unlock()
++	if due {
++		f.wake()
++	}
 +}
 +
 +// refused, sunucunun geri çevirdiği sorguyu kaydeder. Tek tük olması doğaldır; art arda gelirse
@@ -491,6 +594,9 @@ index 0000000..5c392d0
 +	for _, s := range f.servers {
 +		due = due || now.After(s.nextProbe)
 +	}
++	if f.darkLocked() {
++		due = f.hurryLocked(now) || due
++	}
 +	f.mu.Unlock()
 +	if due {
 +		f.wake()
@@ -517,6 +623,7 @@ index 0000000..5c392d0
 +		pending++
 +		go func() {
 +			r := reply{s: s}
++			start := time.Now()
 +			r.data, r.err = f.post(s, body, f.attemptTimeout(s))
 +			f.mu.Lock()
 +			r.switched = epoch != f.netEpoch
@@ -526,17 +633,21 @@ index 0000000..5c392d0
 +				r.refused = true
 +				f.refused(s)
 +			case r.err == nil:
-+				f.noteSuccess(s)
++				f.noteSuccess(s, float64(time.Since(start).Microseconds())/1000)
 +			case !r.switched:
 +				f.noteFailure(s, r.err)
 +			}
 +			replies <- r
 +		}()
 +	}
++	f.mu.Lock()
++	warm := f.pickLocked(nil).warmLocked()
++	f.mu.Unlock()
 +	launch()
 +	var hedge <-chan time.Time
++	var timer *time.Timer
 +	if f.cfg.Hedge && len(f.servers) > 1 {
-+		timer := time.NewTimer(f.hedgeDelay(tried[0]))
++		timer = time.NewTimer(f.hedgeDelay(tried[0]))
 +		defer timer.Stop()
 +		hedge = timer.C
 +	}
@@ -544,8 +655,11 @@ index 0000000..5c392d0
 +	for pending > 0 {
 +		select {
 +		case <-hedge:
-+			hedge = nil
++			if len(tried) == 1 && warm {
++				f.slowdown()
++			}
 +			launch()
++			timer.Reset(max(f.hedgeDelay(tried[len(tried)-1]), time.Second)) // yedek de susarsa bir sonraki
 +		case r := <-replies:
 +			pending--
 +			if r.err == nil && !r.refused {
@@ -576,14 +690,24 @@ index 0000000..5c392d0
 +	return nil, nil, last.err
 +}
 +
-+func (f *Failover) noteSuccess(s *failoverServer) {
++func (f *Failover) noteSuccess(s *failoverServer, took float64) {
 +	f.mu.Lock()
 +	s.queries++
++	if took < s.rtt { // yanıt süresi gecikmeden kısa olamaz: hat hızlanmış (örneğin 2G'den 4G'ye dönüş)
++		s.rtt = 0.5*s.rtt + 0.5*took
++	}
 +	recovered := !s.up && !s.down
 +	if recovered {
 +		s.up, s.reason = true, ""
 +	}
++	retry := s.down && !s.probing // yoklamadan önce yanıt verdi: sırasını bekletme
++	if retry {
++		s.nextProbe, s.backoff = time.Time{}, 0
++	}
 +	f.mu.Unlock()
++	if retry {
++		f.wake()
++	}
 +	if recovered {
 +		f.publish()
 +	}
@@ -612,6 +736,30 @@ index 0000000..5c392d0
 +	}
 +}
 +
++// hurryLocked: hiçbir sunucuya ulaşılamıyorken bir işaret geldi (sorgu, ağ olayı); sıradaki denemeyi öne al.
++func (f *Failover) hurryLocked(now time.Time) (due bool) {
++	for _, s := range f.servers {
++		if s.down && !s.probing && s.nextProbe.Sub(now) > time.Second {
++			s.nextProbe, due = now.Add(500*time.Millisecond), true
++		}
++	}
++	return due
++}
++
++// nudge: ağda bir şey değişti ama adres aynı. Bağlantılara dokunma, yalnızca bekleyen denemeleri öne al.
++func (f *Failover) nudge() {
++	now := time.Now()
++	f.mu.Lock()
++	for _, s := range f.servers {
++		if !s.up {
++			s.nextProbe, s.backoff = now, 0
++		}
++	}
++	f.lastQuery = now
++	f.mu.Unlock()
++	f.wake()
++}
++
 +// resetNetwork is called when the device switches networks: stale connections are dropped and all servers are re-probed.
 +func (f *Failover) resetNetwork() {
 +	f.mu.Lock()
@@ -622,9 +770,10 @@ index 0000000..5c392d0
 +		old := s.transport.Swap(f.newTransport(s))
 +		go old.CloseIdleConnections()
 +		s.nextProbe, s.backoff, s.probing, s.flaps = time.Time{}, 0, false, nil
-+		s.fresh = true
++		s.fresh, s.warm = true, false
 +	}
 +	f.lastQuery = time.Now()
++	f.remeasure = f.lastQuery.Add(10 * time.Second)
 +	f.mu.Unlock()
 +	f.wake()
 +}
@@ -632,7 +781,7 @@ index 0000000..5c392d0
 +func (f *Failover) probe(s *failoverServer, epoch uint64) {
 +	rtt, err := f.check(s)
 +	f.mu.Lock()
-+	wasDown := s.down && !s.fresh
++	wasDown := s.down && !s.fresh && !f.darkLocked() // kullanılabilecek başka sunucu yoksa ikinci denemeyi bekletme
 +	f.mu.Unlock()
 +	if err == nil && wasDown {
 +		// Bir kez yanıt vermesi yetmez: kısa bir arayla ikinci kez de doğrula.
@@ -645,6 +794,7 @@ index 0000000..5c392d0
 +		f.mu.Unlock()
 +		return // ağ bu arada değişti, sonuç geçersiz
 +	}
++	fresh := s.fresh
 +	s.probing, s.fresh = false, false
 +	if err != nil {
 +		if !s.down {
@@ -656,6 +806,9 @@ index 0000000..5c392d0
 +		limit := time.Duration(f.cfg.RetryMax) * time.Second
 +		if now.Sub(s.downSince) > 5*time.Minute && f.othersUpLocked(s) {
 +			limit = max(limit, 2*time.Minute) // uzun arıza: diğerleri çalışırken pili boşa harcama
++		}
++		if f.darkLocked() {
++			limit = min(limit, failoverDarkRetry)
 +		}
 +		s.backoff = min(max(s.backoff*2, time.Duration(f.cfg.RetryMin)*time.Second), limit)
 +		s.nextProbe = now.Add(s.backoff)
@@ -673,16 +826,26 @@ index 0000000..5c392d0
 +		if s.down {
 +			dlog.Noticef("[%s] is back - rtt: %.0f ms", s.info.Name, rtt)
 +			s.rtt = rtt
-+		} else if s.rtt == 0 {
++		} else if s.rtt == 0 || fresh || rtt > 3*s.rtt || rtt < s.rtt/3 { // başka ağ ya da şebeke türü: eski ölçüm geçersiz
 +			s.rtt = rtt
 +		} else {
 +			s.rtt = 0.5*s.rtt + 0.5*rtt
++		}
++		if f.darkLocked() { // bağlantı geri geldi: ötekileri de bekletmeden yokla
++			for _, o := range f.servers {
++				if o != s && o.down {
++					o.nextProbe, o.backoff = now, 0
++				}
++			}
 +		}
 +		s.up, s.down, s.reason, s.backoff = true, false, "", 0
 +		s.nextProbe = now.Add(time.Duration(f.cfg.ProbeInterval) * time.Second)
 +	}
 +	f.rankLocked()
 +	standby := f.pickLocked(nil) != s
++	if standby {
++		s.warm = false
++	}
 +	f.mu.Unlock()
 +	if standby { // yedeklerin bağlantısını açık tutma: karşı taraf sonradan kapatınca radyo boşuna uyanır
 +		s.transport.Load().CloseIdleConnections()
@@ -758,9 +921,13 @@ index 0000000..5c392d0
 +	f.lastQuery = time.Now()
 +	f.mu.Unlock()
 +	sig := make(chan os.Signal, 1)
-+	signal.Notify(sig, syscall.SIGUSR1)
++	signal.Notify(sig, syscall.SIGUSR1, syscall.SIGUSR2)
 +	go func() {
-+		for range sig {
++		for x := range sig {
++			if x == syscall.SIGUSR2 {
++				f.nudge()
++				continue
++			}
 +			dlog.Notice("Network change: reconnecting to all servers")
 +			f.resetNetwork()
 +		}

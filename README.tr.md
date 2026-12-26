@@ -7,8 +7,8 @@ Telefondaki bütün DNS sorgularını şifreleyen KernelSU Next modülü.
 ![Modül panelinin Durum, Sunucular ve Ayarlar sekmeleri, örnek verilerle](docs/panel-tr.png)
 
 > **Uyumluluk:** Yalnızca 64 bit ARM. Başka telefon ve ROM'larda kurulum uyarı verir ama durmaz; modül
-> oralarda denenmedi. Otomatik testler, yukarıdaki ROM'un çekirdeğini ve ağ araçlarını çalıştıran bir sanal
-> makinede yapılır. Gerçek telefonlardan sonuçları Issues bölümüne yazabilirsin.
+> oralarda denenmedi. Otomatik testler, tek bir ROM'un (Infinity X 4.3, Android 17, POCO X7 Pro) çekirdeğini
+> ve ağ araçlarını çalıştıran bir sanal makinede yapılır. Gerçek telefonlardan sonuçları Issues bölümüne yazabilirsin.
 
 ## Kurulum
 1. DNS'i yöneten başka bir modül kullanıyorsan (AdGuardHome gibi) onu kapat.
@@ -28,8 +28,11 @@ Telefondaki bütün DNS sorgularını şifreleyen KernelSU Next modülü.
 - **DNS'i şifreler.** Sorgular seçtiğin sunuculara DNS over HTTPS ile gider. Şifresiz DNS telefondan çıkamaz.
 - **Kesintide sunucu değiştirir.** En hızlı sunucu kullanılır. Yanıt vermezse aynı sorgu hemen sıradakine
   gönderilir. Düzelince ona geri dönülür.
-- **Sızıntı yerine interneti kapatır.** Seçtiğin sunucuların hiçbirine ulaşılamazsa internet kapanır,
-  bağlantı düzelince açılır. İstersen yalnızca DNS'in kapanmasını seçebilirsin.
+- **Sızıntı yerine interneti kapatır.** Seçtiğin sunucuların hiçbirine yaklaşık 20 saniye ulaşılamazsa
+  internet kapanır, bağlantı düzelince açılır. İstersen yalnızca DNS'in kapanmasını seçebilirsin. Bekleme
+  sırasında da şifresiz DNS dışarı çıkamaz; süre, 5G/4G/3G/2G geçişlerinde bağlantı kopmasın diyedir.
+- **Mobil şebekeye uyar.** Şebeke türü ya da IP değişince hemen yeniden bağlanır, 2G gibi yavaş hatlarda
+  daha uzun bekler.
 - **DNSSEC ister.** İmzaları sunucu doğrular. Modül, sunucunun bunu yaptığını düzenli olarak denetler;
   yapmayan sunucuyu kullanmaz.
 - **Ev ağını korur.** Bir site adının modem ya da kamera gibi yerel cihazlara yönlendirilmesini engeller
@@ -100,7 +103,7 @@ Root terminalde `dnsguard` yazınca bütün komutlar listelenir.
 
 ## Kaynaktan derleme
 `bash build.sh`, dnscrypt-proxy 2.1.22'yi indirir, yamayı uygular ve `DNSGuard.zip` dosyasını üretir. Git, Go 1.27
-ve zip yeterlidir. Aynı Go sürümüyle (v1.0.0 için 1.27.5) çıkan dosya, yayımlanan zip ile birebir aynıdır.
+ve zip yeterlidir. Aynı Go sürümüyle (v1.0.1 için 1.27.5) çıkan dosya, yayımlanan zip ile birebir aynıdır.
 
 | Klasör | İçindekiler |
 |---|---|
