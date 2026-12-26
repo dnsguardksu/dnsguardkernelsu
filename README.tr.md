@@ -2,8 +2,7 @@
 
 [English](README.md) | **Türkçe**
 
-Telefondaki bütün DNS sorgularını şifreleyen KernelSU Next modülü. POCO X7 Pro (rodin), Infinity X 4.3
-ve Android 17 için hazırlandı.
+Telefondaki bütün DNS sorgularını şifreleyen KernelSU Next modülü.
 
 ![Modül panelinin Durum, Sunucular ve Ayarlar sekmeleri, örnek verilerle](docs/panel-tr.png)
 
