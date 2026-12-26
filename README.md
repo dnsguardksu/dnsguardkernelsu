@@ -2,8 +2,7 @@
 
 **English** | [Türkçe](README.tr.md)
 
-A KernelSU Next module that encrypts every DNS query on the phone. Made for the POCO X7 Pro (rodin)
-with Infinity X 4.3 and Android 17.
+A KernelSU Next module that encrypts every DNS query on the phone.
 
 ![Status, server and settings tabs of the module panel, with sample data](docs/panel-en.png)
 
