@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>DNSGuard</title>
+<link rel="stylesheet" href="/internal/insets.css">
+<style>
+:root{
+  color-scheme:light dark;
+  --bg:#eef2f3; --card:#fff; --ink:#13232a; --dim:#53666f; --line:#d5dee2; --track:#e3eaed;
+  --ok:#0a6e58; --bad:#a8261c; --warn:#8a5a00; --state:var(--dim); --on-state:#fff;
+}
+@media (prefers-color-scheme:dark){:root{
+  --bg:#0c1518; --card:#142126; --ink:#e4edf0; --dim:#94a8b1; --line:#24353c; --track:#20313a;
+  --ok:#4fc7a5; --bad:#ff8d80; --warn:#f0b75a; --on-state:#0c1518;
+}}
+body[data-mode=open]{--state:var(--ok)} body[data-mode=locked],body[data-mode=off]{--state:var(--bad)} body[data-mode=paused]{--state:var(--warn)}
+*{box-sizing:border-box;margin:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,Roboto,sans-serif;
+  padding:calc(16px + var(--window-inset-top,env(safe-area-inset-top,0px))) 16px calc(32px + var(--window-inset-bottom,env(safe-area-inset-bottom,0px)));
+  max-width:640px;margin-inline:auto;-webkit-tap-highlight-color:transparent}
+header{display:flex;justify-content:space-between;align-items:baseline;color:var(--dim);font-size:14px}
+header b{color:var(--ink);font-size:16px}
+section{background:var(--card);border-radius:14px;padding:16px;margin-bottom:12px}
+h2{font-size:15px;font-weight:600;margin-bottom:10px}
+p.note{color:var(--dim);font-size:14px}
+#hero{border-left:6px solid var(--state);padding:18px 16px}
+#hero h1{font-size:27px;line-height:1.2;font-weight:700;color:var(--state);letter-spacing:-.01em;text-wrap:balance}
+#hero p{margin-top:6px;color:var(--ink)}
+#hero .hint{margin-top:10px;color:var(--warn);font-size:14px}
+.srv{display:grid;grid-template-columns:1fr auto;gap:2px 12px;padding:10px 0;border-top:1px solid var(--line)}
+.srv:first-child{border-top:0;padding-top:0}.srv:last-child{padding-bottom:0}
+.srv .n{font-weight:600}.srv .v{font-variant-numeric:tabular-nums;text-align:right}
+.srv .bar{grid-column:1/-1;height:6px;border-radius:3px;background:var(--track);overflow:hidden}
+.srv .bar i{display:block;height:100%;border-radius:3px;background:var(--dim);transition:width .4s}
+.srv.active .bar i{background:var(--ok)}.srv.down .n,.srv.down .v{color:var(--bad)}
+.srv .s{grid-column:1/-1;color:var(--dim);font-size:13px;overflow-wrap:anywhere}
+.srv.active .s{color:var(--ok)}
+button{font:inherit;font-weight:600;min-height:48px;width:100%;border-radius:12px;border:1px solid var(--line);background:transparent;color:var(--ink);padding:10px 14px;cursor:pointer}
+button.main{background:var(--state);border-color:var(--state);color:var(--on-state)}
+button.danger{color:var(--bad);border-color:var(--bad)}
+button:disabled{opacity:.55}
+button:focus-visible,select:focus-visible,textarea:focus-visible,input:focus-visible+span{outline:3px solid var(--state);outline-offset:2px}
+button+p.note{margin-top:8px}
+nav{position:sticky;top:0;z-index:5;display:flex;gap:4px;background:var(--bg);padding:8px 0;margin-bottom:4px}
+nav button{flex:1;min-height:44px;padding:6px 4px;border:0;border-radius:10px;font-weight:500;font-size:15px;color:var(--dim);display:flex;align-items:center;justify-content:center;gap:5px;white-space:nowrap}
+nav button[aria-selected=true]{background:var(--card);color:var(--ink);font-weight:600}
+nav svg{width:17px;height:17px;flex:none}
+[role=tabpanel][hidden]{display:none}
+.pick{display:grid;grid-template-columns:26px 1fr auto;gap:2px 12px;align-items:start;padding:12px 0;border-top:1px solid var(--line);cursor:pointer}
+.pick:first-of-type{border-top:0;padding-top:2px}.pick:last-of-type{padding-bottom:2px}
+.pick input{width:22px;height:22px;margin:1px 0 0;accent-color:var(--ok)}
+.pick b{font-weight:600;display:block}.pick small{color:var(--dim);font-size:14px;line-height:1.4;display:block}
+.pick .v{color:var(--dim);font-size:14px;font-variant-numeric:tabular-nums}
+.pick .v{text-align:right}.pick .v b{font-size:13px;color:var(--ok)}.pick small.fail{color:var(--bad)}
+.grp{font-size:13px;font-weight:600;color:var(--dim);margin:20px 0 0;padding-bottom:8px;border-bottom:1px solid var(--line)}
+.grp small{display:block;font-weight:400;line-height:1.4}.grp+.pick,.grp+.pick:first-of-type{border-top:0;padding-top:12px}
+#picks .grp:first-child{margin-top:4px}
+#saveSrv{margin-top:14px}#saveSrv.main{position:sticky;bottom:calc(12px + var(--window-inset-bottom,0px))}#mix{margin-top:12px}p.note.warn{color:var(--warn)}
+.seg{display:flex;gap:4px;background:var(--bg);border-radius:12px;padding:4px;margin-bottom:8px}
+.seg button{min-height:44px;padding:6px 4px;border:0;border-radius:9px;font-weight:500;font-size:14px;color:var(--dim)}
+.seg button[aria-pressed=true]{background:var(--card);color:var(--ink);font-weight:600}
+h2+p.note{margin:-4px 0 12px}
+.row{display:flex;justify-content:space-between;align-items:center;gap:16px;padding:12px 0;border-top:1px solid var(--line)}
+.row:first-of-type{border-top:0;padding-top:0}.row:last-child{padding-bottom:0}
+.row small{display:block;color:var(--dim);font-size:13px;line-height:1.4}
+.sw{position:relative;flex:none;width:52px;height:32px}
+.sw input{position:absolute;inset:0;width:100%;height:100%;opacity:0;margin:0;z-index:1}
+.sw span{position:absolute;inset:0;border-radius:16px;background:var(--track);border:1px solid var(--dim)}
+.sw span::after{content:"";position:absolute;width:22px;height:22px;left:4px;top:4px;border-radius:50%;background:var(--dim);transition:transform .15s}
+.sw input:checked+span{background:var(--ok);border-color:var(--ok)}
+.sw input:checked+span::after{transform:translateX(20px);background:var(--card)}
+select{font:inherit;min-height:44px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--ink);padding:0 10px;max-width:50%}
+textarea{font:14px/1.5 ui-monospace,monospace;width:100%;min-height:120px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--ink);padding:10px;margin:10px 0;resize:vertical}
+ul{list-style:none;padding:0}
+#tests li{display:grid;grid-template-columns:22px 1fr;gap:8px;padding:8px 0;border-top:1px solid var(--line);font-size:15px}
+#tests li small{color:var(--dim);display:block;overflow-wrap:anywhere}
+#tests{margin-top:12px}#tests:empty{display:none}
+.ok{color:var(--ok)}.fail{color:var(--bad)}.skip{color:var(--dim)}
+#events li{display:grid;grid-template-columns:auto 1fr;gap:10px;font-size:14px;padding:6px 0;border-top:1px solid var(--line);overflow-wrap:anywhere}
+#events li:first-child{border-top:0}#events time{color:var(--dim);font-variant-numeric:tabular-nums}
+#events .bad{color:var(--bad)}#events .warn{color:var(--warn)}#events .good{color:var(--ok)}
+#msg{position:fixed;left:16px;right:16px;bottom:calc(16px + var(--window-inset-bottom,0px));background:var(--ink);color:var(--bg);border-radius:12px;padding:12px 16px;opacity:0;transform:translateY(12px);transition:.2s;pointer-events:none;max-width:608px;margin:auto}
+#msg.on{opacity:1;transform:none}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body data-mode="">
+<header><b>DNSGuard</b><span id="ver"></span></header>
+<nav role="tablist">
+  <button role="tab" id="t-status" aria-controls="p-status" aria-selected="true" data-i="tabStatus"></button>
+  <button role="tab" id="t-servers" aria-controls="p-servers" aria-selected="false" data-i="tabServers"></button>
+  <button role="tab" id="t-settings" aria-controls="p-settings" aria-selected="false" data-i="tabSettings"></button>
+  <button role="tab" id="t-lang" aria-controls="p-lang" aria-selected="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/></svg><span data-i="tabLang"></span></button>
+</nav>
+
+<main>
+<div role="tabpanel" id="p-status" aria-labelledby="t-status">
+  <section id="hero" aria-live="polite"><h1 id="title"></h1><p id="sub"></p><p id="hint" class="hint" hidden></p></section>
+  <section><h2 data-i="inUse"></h2><div id="servers"></div></section>
+  <section><button id="portal" class="main"></button><p class="note" id="portalNote"></p></section>
+  <section><h2 data-i="testTitle"></h2><button id="test" data-i="testStart"></button><ul id="tests"></ul></section>
+  <section><h2 data-i="events"></h2>
+    <div class="seg" id="evSeg"><button data-l="all" aria-pressed="true"></button><button data-l="warn" aria-pressed="false"></button><button data-l="bad" aria-pressed="false"></button></div>
+    <ul id="events"></ul><p class="note" id="evNote"></p></section>
+</div>
+
+<div role="tabpanel" id="p-servers" aria-labelledby="t-servers" hidden>
+  <section><h2 data-i="pickTitle"></h2><p class="note" data-i="pickNote"></p>
+    <button id="speed" data-i="speedStart"></button><p class="note" data-i="speedNote"></p></section>
+  <section><div id="picks"></div>
+    <p class="note" id="mix" hidden></p>
+    <button id="saveSrv" disabled></button></section>
+</div>
+
+<div role="tabpanel" id="p-settings" aria-labelledby="t-settings" hidden>
+  <section>
+    <div class="row"><label for="ks"><span data-i="ks"></span><small data-i="ksNote"></small></label>
+      <select id="ks"><option value="internet" data-i="ksNet"></option><option value="dns" data-i="ksDns"></option></select></div>
+    <div class="row"><label for="doh"><span data-i="doh"></span><small data-i="dohNote"></small></label>
+      <div class="sw"><input type="checkbox" id="doh"><span></span></div></div>
+    <div class="row"><label for="ntf"><span data-i="ntf"></span><small data-i="ntfNote"></small></label>
+      <div class="sw"><input type="checkbox" id="ntf"><span></span></div></div>
+    <div class="row"><label for="evs"><span data-i="evs"></span><small data-i="evsNote"></small></label>
+      <div class="sw"><input type="checkbox" id="evs"><span></span></div></div>
+    <div class="row"><label for="pm"><span data-i="pm"></span><small data-i="pmNote"></small></label><select id="pm"></select></div>
+  </section>
+  <section><h2 data-i="spdTitle"></h2>
+    <div class="row"><label for="exp"><span data-i="exp"></span><small data-i="expNote"></small></label>
+      <div class="sw"><input type="checkbox" id="exp"><span></span></div></div>
+    <div class="row"><label for="bak"><span data-i="bak"></span><small data-i="bakNote"></small></label>
+      <div class="sw"><input type="checkbox" id="bak"><span></span></div></div>
+  </section>
+  <section><h2 data-i="homeTitle"></h2>
+    <div class="row"><label for="loc"><span data-i="loc"></span><small data-i="locNote"></small></label>
+      <div class="sw"><input type="checkbox" id="loc"><span></span></div></div>
+  </section>
+  <section><h2 data-i="rebTitle"></h2><p class="note" data-i="rebNote"></p><p class="note" id="reb"></p>
+    <textarea id="allow" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
+    <button id="saveAllow" data-i="save"></button></section>
+  <section><button id="off" class="danger" data-i="off"></button><p class="note" data-i="offNote"></p></section>
+</div>
+
+<div role="tabpanel" id="p-lang" aria-labelledby="t-lang" hidden>
+  <section><h2 data-i="langTitle"></h2>
+    <label class="pick"><input type="radio" name="lang" value="auto"><span><b data-i="langAuto"></b><small data-i="langAutoNote"></small></span></label>
+    <label class="pick"><input type="radio" name="lang" value="tr"><span><b lang="tr">Türkçe</b></span></label>
+    <label class="pick"><input type="radio" name="lang" value="en"><span><b lang="en">English</b></span></label>
+  </section>
+  <section><p class="note" data-i="langNote"></p></section>
+</div>
+</main>
+<div id="msg" role="status"></div>
+
+<script>
+const BIN='/data/adb/modules/dnsguard/bin/dnsguard';
+const TEXT={
+tr:{tabStatus:'Durum',tabServers:'Sunucular',tabSettings:'Ayarlar',tabLang:'Dil',
+ loading:['Durum alınıyor',''],
+ open:['Koruma açık','DNS sorguların şifreli gidiyor. Şu an {0} kullanılıyor.'],
+ locked:['İnternet kapatıldı','DNS sunucularının hiçbirine ulaşılamadı. Sızıntı olmasın diye internet kapalı; bağlantı düzelince kendiliğinden açılır.'],
+ lockedDns:['DNS kapatıldı','DNS sunucularının hiçbirine ulaşılamadı. Bağlantı düzelince kendiliğinden açılır.'],
+ nonet:['İnternet bağlantısı yok','Wi-Fi ya da mobil veri gelince koruma kendiliğinden devam eder.'],
+ switching:['Bağlanılıyor','DNS sunucularına güvenli bağlantı kuruluyor.'],
+ paused:['Koruma duraklatıldı','DNS sorguların şu an şifresiz gidiyor. Kalan süre {0}; bitince koruma kendiliğinden açılır.'],
+ off:['Koruma kapalı','DNS sorguların şifresiz gidiyor.'],
+ dead:'DNSGuard çalışmıyor',
+ hintClock:'Telefonun tarihi ya da saati yanlış görünüyor. Düzeltmeden güvenli bağlantı kurulamaz.',
+ hintFw:'Güvenlik duvarı kuralları yüklenemedi. Ayrıntılar aşağıda, son olaylarda.',
+ hintPortal:'Otel ya da kafe Wi-Fi\'ındaysan korumayı duraklat, ağa giriş yap; gerisi kendiliğinden olur.',
+ inUse:'Seçtiğin sunucular',using:'Kullanılıyor, {0} sorgu',standby:'Yedekte bekliyor',down:'ulaşılamıyor',offList:'Koruma kapalıyken sunuculara bağlanılmaz.',
+ pause:'Wi-Fi girişi için duraklat ({0} dk)',resume:'Korumayı şimdi aç',turnOn:'Korumayı aç',
+ pauseNote:'Otel, kafe ya da havalimanı Wi-Fi\'ında giriş sayfası açılmıyorsa kullan. Giriş yapınca koruma kendiliğinden geri gelir.',
+ testTitle:'Sızıntı testi',testStart:'Testi başlat',testAgain:'Testi tekrarla',testing:'Test ediliyor…',testOk:'Her şey yolunda',testBad:'{0} sorun bulundu',
+ pass:'tamam',fail:'sorun var',skip:'atlandı',events:'Son olaylar',
+ evAll:'Tümü',evWarn:'Uyarı',evBad:'Kritik',evNone:{all:'Henüz olay yok.',warn:'Uyarı yok.',bad:'Kritik olay yok.'},evOff:'Olay kaydı kapalı. Ayarlar sekmesinden açabilirsin.',
+ evs:'Olayları kaydet',evsNote:'Kapatırsan yeni olay yazılmaz, eskiler de silinir',
+ spdTitle:'Hız',exp:'Sık girilen siteleri hızlandır',expNote:'Daha önce girdiğin sitenin adresi bekletmeden verilir, yenisi arka planda alınır. Site o arada taşındıysa ilk deneme açılmayabilir, yarım dakikada düzelir.',
+ bak:'Yavaş yanıtta yedeğe de sor',bakNote:'Kullandığın sunucu gecikirse aynı soru yedeğe de gider, önce gelen yanıt kullanılır.',
+ homeTitle:'Ev ağı',loc:'Ev cihazlarını adıyla aç',locNote:'nas.lan gibi .lan ile biten adlar, bağlı olduğun Wi-Fi\'nin modemine şifresiz sorulur. Böyle bir adres kullanmıyorsan kapalı kalsın.',
+ pickTitle:'Sunucu seçimi',pickNote:'Seçtiklerinin en hızlısı kullanılır. O koparsa hemen sıradakine geçilir, düzelince geri dönülür. Üç ya da daha fazla seçmek en güvenlisi.',
+ mix:'Seçtiklerinin hepsi {0} engellemiyor. Bu engel yalnızca onu yapan sunucu kullanılırken çalışır. Hep çalışsın istiyorsan yalnızca “{1}” grubundan seç.',
+ mixWhat:{malware:'zararlı siteleri',ads:'reklamları',family:'yetişkin içeriği'},
+ groups:{plain:['Filtresiz'],malware:['Zararlı site engelleyenler'],ads:['Reklam engelleyenler'],family:['Aile koruması','Google\'da güvenli aramayı da zorunlu kılar'],custom:['Senin eklediklerin']},
+ speedStart:'Sunucuların hızını ölç',speedAgain:'Yeniden ölç',speedRun:'Ölçülüyor…',speedNote:'Seçmediklerin dahil hepsini ölçer, birkaç saniye sürer. Sonuç şu anki bağlantına göredir.',speedBest:'En hızlısı {0}, {1} ms',fastest:'en hızlı',
+ pickSave:'Seçimi kaydet ({0})',pickSaved:'Kaydedildi, sunuculara bağlanılıyor',pickMax:'En fazla {0} sunucu seçebilirsin',pickMin:'En az bir sunucu seçili kalmalı',
+ ks:'Sunuculara ulaşılamazsa',ksNote:'Sızıntı olmaması için neyin kapatılacağını seç',ksNet:'İnterneti kapat',ksDns:'Sadece DNS\'i kapat',
+ doh:'Uygulamalar korumayı atlamasın',dohNote:'Chrome ve Firefox gibi uygulamaların kendi DNS\'ini kullanmasını engeller',
+ ntf:'Bildirimler',ntfNote:'İnternet kapatılınca haber ver',pm:'Duraklatma süresi',pmNote:'Wi-Fi girişi için',min:'{0} dakika',
+ rebTitle:'Yerel ağ koruması',rebNote:'Bir sitenin ev ağındaki modem, kamera gibi cihazlara gizlice ulaşmasını engeller (DNS rebinding). Plex ya da kendi NAS\'ın çalışmıyorsa adını buraya yaz, her satıra bir tane.',
+ rebCount:'Telefon açıldığından beri {0} yanıt engellendi.',save:'Kaydet',saved:'Kaydedildi',allowLabel:'İzin verilen adlar',
+ offBtn:'Korumayı kapat',offSure:'Kapatmak için bir kez daha dokun',offDone:'Koruma kapatıldı',offNote:'Telefonu yeniden başlatınca koruma tekrar açılır.',
+ langTitle:'Dil seçimi',langAuto:'Telefonun dili',langAutoNote:'Telefon Türkçe ise Türkçe, değilse İngilizce',langNote:'Bildirimler, olaylar ve KernelSU\'daki modül açıklaması da bu dilde gösterilir.',
+ noKsu:'Bu sayfayı KernelSU Next içinden aç.',slow:'Komut çok uzun sürdü, tekrar dene',noReply:'Yanıt alınamadı'},
+en:{tabStatus:'Status',tabServers:'Servers',tabSettings:'Settings',tabLang:'Language',
+ loading:['Checking status',''],
+ open:['Protection is on','Your DNS queries are encrypted. {0} is in use right now.'],
+ locked:['Internet access blocked','None of the DNS servers can be reached. Internet access is blocked to prevent leaks and returns by itself once a server responds.'],
+ lockedDns:['DNS blocked','None of the DNS servers can be reached. DNS returns by itself once a server responds.'],
+ nonet:['No network connection','Protection continues by itself when Wi-Fi or mobile data is back.'],
+ switching:['Connecting','Making a secure connection to the DNS servers.'],
+ paused:['Protection paused','Your DNS queries are not encrypted right now. Time left: {0}. Protection then turns itself back on.'],
+ off:['Protection is off','Your DNS queries are not encrypted.'],
+ dead:'DNSGuard is not running',
+ hintClock:'The phone\'s date or time looks wrong. A secure connection is not possible until you fix it.',
+ hintFw:'The firewall rules could not be loaded. See recent events below.',
+ hintPortal:'On hotel or café Wi-Fi, pause protection and sign in to the network. The rest happens by itself.',
+ inUse:'Your servers',using:'In use, {0} queries',standby:'Standing by',down:'unreachable',offList:'No servers are contacted while protection is off.',
+ pause:'Pause for Wi-Fi sign-in ({0} min)',resume:'Turn protection on now',turnOn:'Turn protection on',
+ pauseNote:'Use this when the sign-in page does not open on hotel, café or airport Wi-Fi. Protection returns by itself once you have signed in.',
+ testTitle:'Leak test',testStart:'Run test',testAgain:'Run test again',testing:'Testing…',testOk:'Everything looks good',testBad:'Problems found: {0}',
+ pass:'passed',fail:'failed',skip:'skipped',events:'Recent events',
+ evAll:'All',evWarn:'Warnings',evBad:'Critical',evNone:{all:'No events yet.',warn:'No warnings.',bad:'No critical events.'},evOff:'The event log is off. You can turn it on in Settings.',
+ evs:'Keep an event log',evsNote:'If turned off, nothing new is recorded and old entries are deleted',
+ spdTitle:'Speed',exp:'Speed up sites you visit often',expNote:'The address of a site you have visited before is returned at once and refreshed in the background. If the site has moved in the meantime, the first try may fail; it recovers within half a minute.',
+ bak:'Ask a backup when replies are slow',bakNote:'If the server in use is slow, the same question also goes to a backup and the first answer wins.',
+ homeTitle:'Home network',loc:'Open home devices by name',locNote:'Names ending in .lan, such as nas.lan, are looked up unencrypted on the router of your current Wi-Fi. Leave this off if you do not use such names.',
+ pickTitle:'Choose servers',pickNote:'The fastest of your choices is used. If it drops, the next one takes over at once, and it returns when it recovers. Choosing three or more is safest.',
+ mix:'Not all of your choices block {0}. That blocking only works while a server that does it is in use. If you always want it, select only from “{1}”.',
+ mixWhat:{malware:'malicious sites',ads:'ads',family:'adult content'},
+ groups:{plain:['Unfiltered'],malware:['Block malicious sites'],ads:['Block ads'],family:['Family protection','Also enforces safe search on Google'],custom:['Added by you']},
+ speedStart:'Measure server speed',speedAgain:'Measure again',speedRun:'Measuring…',speedNote:'Measures every server, including those not selected. Takes a few seconds. The result depends on your current connection.',speedBest:'Fastest: {0}, {1} ms',fastest:'fastest',
+ pickSave:'Save selection ({0})',pickSaved:'Saved, connecting to the servers',pickMax:'You can select up to {0} servers',pickMin:'At least one server must stay selected',
+ ks:'If no server is reachable',ksNote:'Choose what to block to prevent leaks',ksNet:'Block internet',ksDns:'Block DNS only',
+ doh:'Stop apps bypassing protection',dohNote:'Keeps apps such as Chrome and Firefox from using their own DNS',
+ ntf:'Notifications',ntfNote:'Tell me when internet access is blocked',pm:'Pause length',pmNote:'For Wi-Fi sign-in',min:'{0} minutes',
+ rebTitle:'Local network protection',rebNote:'Stops websites from secretly reaching devices on your home network, such as your router or cameras (DNS rebinding). If Plex or your own NAS does not work, add its name here, one per line.',
+ rebCount:'Answers blocked since the phone started: {0}.',save:'Save',saved:'Saved',allowLabel:'Allowed names',
+ offBtn:'Turn protection off',offSure:'Tap once more to turn it off',offDone:'Protection turned off',offNote:'Protection turns on again when you restart the phone.',
+ langTitle:'Choose language',langAuto:'Phone language',langAutoNote:'Turkish if the phone is in Turkish, otherwise English',langNote:'Notifications, events and the module description in KernelSU also use this language.',
+ noKsu:'Open this page from KernelSU Next.',slow:'The command took too long, try again',noReply:'No reply'}};
+const $=id=>document.getElementById(id);
+let lang=(navigator.language||'').startsWith('tr')?'tr':'en',seq=0,busy=false,last=null,draft=null,mt,armed,tested=false,level='all',speed=null,evKey='';
+const t=(k,...a)=>{let s=TEXT[lang][k];if(Array.isArray(s))return s.map(x=>x.replace(/\{(\d)\}/g,(_,i)=>a[i]));return s.replace(/\{(\d)\}/g,(_,i)=>a[i])};
+const el=(tag,c,x)=>{const e=document.createElement(tag);if(c)e.className=c;if(x!=null)e.textContent=x;return e};
+const cap=s=>s?s[0].toLocaleUpperCase(lang)+s.slice(1):s;
+const clock=s=>Math.floor(s/60)+':'+String(s%60).padStart(2,'0');
+function say(x){$('msg').textContent=x;$('msg').classList.add('on');clearTimeout(mt);mt=setTimeout(()=>$('msg').classList.remove('on'),3500)}
+
+function setLang(l){
+  lang=l;document.documentElement.lang=l;
+  document.querySelectorAll('[data-i]').forEach(e=>{const k=e.dataset.i==='off'?'offBtn':e.dataset.i;e.textContent=t(k)});
+  $('allow').setAttribute('aria-label',t('allowLabel'));
+  $('test').textContent=t(tested?'testAgain':'testStart');if(!$('speed').disabled)$('speed').textContent=t(speed?'speedAgain':'speedStart');evKey='';
+  const v=$('pm').value;$('pm').replaceChildren(...[3,5,10,15].map(n=>new Option(t('min',n),n)));if(v)$('pm').value=v;
+  if(!last){[$('title').textContent,$('sub').textContent]=t('loading')}
+}
+function sh(cmd){return new Promise((res,rej)=>{
+  if(typeof ksu==='undefined'||!ksu.exec)return rej(new Error(t('noKsu')));
+  const cb='dg_cb_'+(++seq),tm=setTimeout(()=>{delete window[cb];rej(new Error(t('slow')))},95000);
+  window[cb]=(code,out,err)=>{clearTimeout(tm);delete window[cb];res({code,out,err})};
+  try{ksu.exec(cmd,'{}',cb)}catch(e){clearTimeout(tm);delete window[cb];rej(e)}
+})}
+async function dg(...a){
+  const r=await sh(BIN+' '+a.join(' ')+' --json');
+  let j;try{j=JSON.parse(r.out)}catch(e){throw new Error((r.err||r.out||t('noReply')).trim())}
+  if(j&&j.error)throw new Error(j.error);
+  return j;
+}
+
+function render(s){
+  if(s.lang!==lang){last=s;setLang(s.lang)}
+  last=s;$('ver').textContent='v'+s.version;
+  const act=s.servers.find(x=>x.name===s.active),dns=s.config.kill_switch==='dns',fresh=Date.now()/1000-s.since<8;
+  const waiting=s.mode==='locked'&&s.network&&(fresh||s.servers.every(x=>!x.reason&&!x.up))||s.mode==='open'&&!s.active;
+  document.body.dataset.mode=waiting?'':s.mode;
+  const T=s.mode==='open'&&!waiting?t('open',act?act.label:s.active):s.mode==='paused'?t('paused',clock(s.pause_left)):s.mode==='off'?t('off'):!s.network?t('nonet'):waiting?t('switching'):t(dns?'lockedDns':'locked');
+  $('title').textContent=T[0];$('sub').textContent=T[1];
+  const hint=s.clock_hint?t('hintClock'):!s.firewall_ok&&s.mode!=='off'?t('hintFw'):s.mode==='locked'&&s.network&&!waiting?t('hintPortal'):'';
+  $('hint').hidden=!hint;$('hint').textContent=hint;
+
+  const max=Math.max(60,...s.servers.filter(x=>x.up).map(x=>x.rtt_ms));
+  $('servers').replaceChildren(...(s.mode==='off'||!s.servers.length?[el('p','note',s.mode==='off'?t('offList'):t('switching')[1])]:s.servers.map(x=>{
+    const on=x.up&&x.name===s.active,d=el('div','srv'+(on?' active':x.up||!x.reason?'':' down'));
+    const bar=el('div','bar'),i=el('i');i.style.width=x.up?Math.max(4,100*x.rtt_ms/max)+'%':'0';bar.append(i);
+    d.append(el('span','n',x.label),el('span','v',x.up?Math.round(x.rtt_ms)+' ms':x.reason?t('down'):''),bar,el('span','s',on?t('using',x.queries):x.up?t('standby'):cap(x.status)));
+    return d})));
+
+  $('portal').textContent=s.mode==='paused'?t('resume'):s.mode==='off'?t('turnOn'):t('pause',s.config.portal_minutes);
+  $('portalNote').textContent=s.mode==='paused'||s.mode==='off'?'':t('pauseNote');
+  $('off').disabled=s.mode==='off';
+  if(!busy){$('ks').value=s.config.kill_switch;$('doh').checked=s.config.block_app_doh;$('ntf').checked=s.config.notify;
+    $('evs').checked=s.config.keep_events;$('exp').checked=s.config.serve_expired;$('bak').checked=s.config.ask_backup;$('loc').checked=s.config.local_names;
+    const v=String(s.config.portal_minutes);if(![...$('pm').options].some(o=>o.value===v))$('pm').add(new Option(t('min',v),v));$('pm').value=v;
+    document.querySelectorAll('[name=lang]').forEach(r=>r.checked=r.value===s.config.language)}
+  $('reb').textContent=t('rebCount',s.rebind_blocked||0);
+  picks(s);
+  events(s);
+}
+function events(s){
+  const on=s.config.keep_events,key=JSON.stringify([level,on,s.lang,s.events.length,s.events[0],s.events.at(-1)]);
+  if(key===evKey)return;evKey=key; // değişmediyse listeyi yeniden kurma: kaydırma ve metin seçimi bozulmasın
+  $('evSeg').hidden=!on;$('evSeg').style.display=on?'':'none';
+  document.querySelectorAll('#evSeg button').forEach(b=>{const l=b.dataset.l,n=l==='all'?0:s.events.filter(e=>e.level===l).length;
+    b.textContent=t({all:'evAll',warn:'evWarn',bad:'evBad'}[l])+(n?' '+n:'');b.setAttribute('aria-pressed',l===level)});
+  const L=on?s.events.filter(e=>level==='all'||e.level===level).slice(-40).reverse():[],today=new Date().toLocaleDateString('sv');
+  $('events').replaceChildren(...L.map(e=>{const l=el('li',e.level),d=e.time.slice(0,10),c=el('time',null,(d===today?'':d.slice(8)+'.'+d.slice(5,7)+' ')+e.time.slice(11,16));c.title=e.time;l.append(c,el('span',null,e.text));return l}));
+  $('evNote').textContent=on?(L.length?'':TEXT[lang].evNone[level]):t('evOff');
+}
+function picks(s){
+  const saved=s.choices.filter(c=>c.active).map(c=>c.name),cur=draft||new Set(saved),box=$('picks'),focus=document.activeElement&&document.activeElement.dataset.n;
+  const G=TEXT[lang].groups,out=[];
+  for(const g of Object.keys(G)){
+    const list=s.choices.filter(c=>c.group===g);if(!list.length)continue;
+    const h=el('h3','grp',G[g][0]);if(G[g][1])h.append(el('small',null,G[g][1]));out.push(h);
+    const best=speed&&Math.min(...list.map(c=>speed[c.name]?.rtt_ms||1e9));
+    for(const c of list){
+      const l=el('label','pick'),i=el('input'),m=el('span'),v=el('span','v'),live=s.servers.find(x=>x.name===c.name),sp=speed&&speed[c.name],ms=sp?sp.rtt_ms:live&&live.up?live.rtt_ms:0;
+      i.type='checkbox';i.checked=cur.has(c.name);i.dataset.n=c.name;
+      i.onchange=()=>{const d=new Set(cur);i.checked?d.add(c.name):d.delete(c.name);
+        if(d.size>s.max_servers){say(t('pickMax',s.max_servers))}else if(!d.size){say(t('pickMin'))}else draft=d;picks(last)};
+      m.append(el('b',null,c.label),el('small',null,c.desc));if(sp&&!ms)m.append(el('small','fail',cap(sp.status)));
+      v.textContent=ms?Math.round(ms)+' ms':'';if(sp&&ms===best&&list.length>1)v.append(el('b',null,t('fastest')));
+      l.append(i,m,v);out.push(l)}
+  }
+  box.replaceChildren(...out);
+  const sel=s.choices.filter(c=>cur.has(c.name)),ads=c=>c.group==='ads'||c.group==='family'&&c.name!=='cloudflare-family';
+  const mix=['family','ads','malware'].find(g=>sel.some(c=>c.group===g)&&!sel.every(c=>g==='ads'?ads(c):g==='malware'?c.group!=='plain':c.group===g));
+  $('mix').hidden=!mix;$('mix').classList.toggle('warn',mix==='family');if(mix)$('mix').textContent=t('mix',TEXT[lang].mixWhat[mix],G[mix][0]);
+  if(focus)box.querySelector('[data-n="'+focus+'"]')?.focus();
+  if(draft&&draft.size===saved.length&&saved.every(n=>draft.has(n)))draft=null;
+  $('saveSrv').disabled=!draft||busy;$('saveSrv').classList.toggle('main',!!draft);$('saveSrv').textContent=t('pickSave',(draft||cur).size);
+}
+function dead(e){document.body.dataset.mode='locked';$('title').textContent=t('dead');$('sub').textContent=e.message}
+async function refresh(){if(document.hidden||busy)return;try{const s=await dg('status');if(!busy)render(s)}catch(e){if(!busy)dead(e)}}
+async function act(btn,fn,ok){busy=true;if(btn)btn.disabled=true;let r,err;
+  try{r=await fn()}catch(e){err=e}
+  busy=false;if(btn)btn.disabled=false;
+  if(err){say(err.message);refresh()}else{if(r&&r.mode)render(r);if(ok)say(t(ok))}
+  return !err}
+
+document.querySelectorAll('[role=tab]').forEach(b=>b.onclick=()=>document.querySelectorAll('[role=tab]').forEach(x=>{
+  const on=x===b;x.setAttribute('aria-selected',on);$(x.getAttribute('aria-controls')).hidden=!on;if(on)scrollTo(0,0)}));
+$('portal').onclick=e=>act(e.target,()=>dg(last&&last.mode==='paused'?'resume':last&&last.mode==='off'?'on':'pause'));
+$('ks').onchange=e=>act(e.target,()=>dg('set','kill_switch',e.target.value),'saved');
+$('doh').onchange=e=>act(e.target,()=>dg('set','block_app_doh',e.target.checked),'saved');
+$('ntf').onchange=e=>act(e.target,()=>dg('set','notify',e.target.checked),'saved');
+for(const [id,k] of [['evs','keep_events'],['exp','serve_expired'],['bak','ask_backup'],['loc','local_names']])$(id).onchange=e=>act(e.target,()=>dg('set',k,e.target.checked),'saved');
+$('evSeg').onclick=e=>{const l=e.target.dataset.l;if(l){level=l;if(last)events(last)}};
+$('speed').onclick=async e=>{const b=e.target;b.disabled=true;b.textContent=t('speedRun');
+  try{const R=await dg('speedtest');speed=Object.fromEntries(R.map(r=>[r.name,r]));const f=R.filter(r=>r.rtt_ms).sort((a,b)=>a.rtt_ms-b.rtt_ms)[0];if(last)picks(last);if(f)say(t('speedBest',f.label,Math.round(f.rtt_ms)))}catch(x){say(x.message)}
+  b.disabled=false;b.textContent=t(speed?'speedAgain':'speedStart')};
+$('pm').onchange=e=>act(e.target,()=>dg('set','portal_minutes',e.target.value),'saved');
+$('saveSrv').onclick=e=>{const order=last.choices.map(c=>c.name).filter(n=>draft.has(n));
+  act(e.target,async()=>{const r=await dg('set','servers',order.join(','));draft=null;return r},'pickSaved')};
+document.querySelectorAll('[name=lang]').forEach(r=>r.onchange=()=>{$('tests').replaceChildren();tested=false;act(null,()=>dg('set','language',r.value),'saved')});
+$('test').onclick=async e=>{const b=e.target;b.disabled=true;b.textContent=t('testing');$('tests').replaceChildren();
+  try{const R=await dg('test');$('tests').replaceChildren(...R.map(r=>{const l=el('li'),d=el('div',null,r.name),m=el('span',r.result,{ok:'✓',fail:'✕',skip:'–'}[r.result]);
+      m.setAttribute('aria-label',t({ok:'pass',fail:'fail',skip:'skip'}[r.result]));d.append(el('small',null,cap(r.detail)));l.append(m,d);return l}));
+    const f=R.filter(r=>r.result==='fail').length;say(f?t('testBad',f):t('testOk'))}catch(x){say(x.message)}
+  tested=true;b.disabled=false;b.textContent=t('testAgain')};
+$('saveAllow').onclick=e=>act(e.target,async()=>{const u=new TextEncoder().encode($('allow').value.replace(/\r/g,'').replace(/\n*$/,'\n'));
+  await dg('allow-set',btoa(String.fromCharCode(...u)))},'saved');
+$('off').onclick=e=>{const b=e.target;if(!armed){b.textContent=t('offSure');armed=setTimeout(()=>{armed=null;b.textContent=t('offBtn')},4000);return}
+  clearTimeout(armed);armed=null;b.textContent=t('offBtn');act(b,()=>dg('off'),'offDone')};
+setLang(lang);dg('allow-get').then(x=>{$('allow').value=x}).catch(()=>{});
+refresh();setInterval(refresh,2000);document.addEventListener('visibilitychange',refresh);
+</script>
+</body>
+</html>

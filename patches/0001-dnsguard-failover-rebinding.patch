@@ -1,0 +1,1189 @@
+diff --git a/dnscrypt-proxy/config.go b/dnscrypt-proxy/config.go
+index 608e701..eee0a55 100644
+--- a/dnscrypt-proxy/config.go
++++ b/dnscrypt-proxy/config.go
+@@ -73,6 +73,7 @@ type Config struct {
+ 	CloakFile                string                      `toml:"cloaking_rules"`
+ 	CaptivePortals           CaptivePortalsConfig        `toml:"captive_portals"`
+ 	StaticsConfig            map[string]StaticConfig     `toml:"static"`
++	Failover                 FailoverConfig              `toml:"failover"`
+ 	SourcesConfig            map[string]SourceConfig     `toml:"sources"`
+ 	BrokenImplementations    BrokenImplementationsConfig `toml:"broken_implementations"`
+ 	SourceRequireDNSSEC      bool                        `toml:"require_dnssec"`
+@@ -530,6 +531,12 @@ func ConfigLoad(proxy *Proxy, flags *ConfigFlags) error {
+ 	}
+ 
+ 	// Exit if just checking configuration
++	if *flags.Check && len(os.Getenv("DNSGUARD_SPEEDTEST")) > 0 {
++		if err := failoverSpeedTest(proxy); err != nil {
++			return err
++		}
++		os.Exit(0)
++	}
+ 	if *flags.Check {
+ 		dlog.Notice("Configuration successfully checked")
+ 		os.Exit(0)
+diff --git a/dnscrypt-proxy/config_loader.go b/dnscrypt-proxy/config_loader.go
+index 69bff22..94fcb5f 100644
+--- a/dnscrypt-proxy/config_loader.go
++++ b/dnscrypt-proxy/config_loader.go
+@@ -226,6 +226,8 @@ func configureLoadBalancing(proxy *Proxy, config *Config) {
+ 		lbStrategy = LBStrategyFirst{}
+ 	case "random":
+ 		lbStrategy = LBStrategyRandom{}
++	case "failover":
++		lbStrategy = LBStrategyFailover{}
+ 	case "wp2":
+ 		lbStrategy = LBStrategyWP2{}
+ 	default:
+@@ -241,6 +243,7 @@ func configureLoadBalancing(proxy *Proxy, config *Config) {
+ 		}
+ 	}
+ 	proxy.serversInfo.lbStrategy = lbStrategy
++	proxy.failoverConfig = config.Failover
+ 	proxy.serversInfo.lbEstimator = config.LBEstimator
+ }
+ 
+diff --git a/dnscrypt-proxy/failover.go b/dnscrypt-proxy/failover.go
+new file mode 100644
+index 0000000..5c392d0
+--- /dev/null
++++ b/dnscrypt-proxy/failover.go
+@@ -0,0 +1,831 @@
++package main
++
++// DNSGuard failover katmanı (lb_strategy = 'failover').
++//
++//   - Her zaman tek bir sunucu kullanılır: erişilebilen en hızlısı ("primary").
++//   - Bir sorgu başarısız olursa AYNI sorgu hemen sıradaki sunucuya gönderilir; istemci hata görmez.
++//   - Başarısız sunucu arka planda yoklanır; düzelince ve hâlâ en hızlıysa trafik ona geri döner.
++//   - Her yoklama, sunucunun DNSSEC doğruladığını (AD biti) da denetler; doğrulamayan sunucu kullanılmaz.
++//   - Sunucu adresleri yapılandırmada IP olarak verilir. Bu yolda hiçbir isim çözümlemesi yapılmaz,
++//     dolayısıyla bootstrap/sistem DNS'ine düşme (sızıntı) ihtimali yoktur.
++
++import (
++	"bytes"
++	"context"
++	crand "crypto/rand"
++	"crypto/tls"
++	"crypto/x509"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"math/rand"
++	"net"
++	"net/http"
++	"net/url"
++	"os"
++	"os/signal"
++	"slices"
++	"strconv"
++	"sync"
++	"sync/atomic"
++	"syscall"
++	"time"
++
++	"codeberg.org/miekg/dns"
++	"github.com/VividCortex/ewma"
++	"github.com/jedisct1/dlog"
++	stamps "github.com/jedisct1/go-dnsstamps"
++)
++
++const (
++	failoverStateFDEnv   = "DNSGUARD_STATE_FD"
++	failoverDialStagger  = 300 * time.Millisecond
++	failoverProbeTimeout = 5 * time.Second
++	failoverFlapWindow   = 10 * time.Minute
++	failoverStaleAfter   = 75 * time.Second
++	failoverCoolDown     = 15 * time.Second
++)
++
++// FailoverConfig is the [failover] section of the configuration file.
++type FailoverConfig struct {
++	ProbeInterval int                 `toml:"probe_interval"` // sağlıklı sunucuların gecikmesini yeniden ölçme aralığı (sn)
++	RetryMin      int                 `toml:"retry_min"`      // erişilemeyen sunucuyu ilk yeniden deneme (sn)
++	RetryMax      int                 `toml:"retry_max"`      // en uzun yeniden deneme aralığı (sn)
++	RequireDNSSEC bool                `toml:"require_dnssec"` // AD biti olmayan sunucuyu reddet
++	Hedge         bool                `toml:"hedge"`          // yanıt gecikirse aynı sorguyu yedeğe de gönder
++	ServeExpired  bool                `toml:"serve_expired"`  // süresi dolan yanıtı hemen ver, arka planda yenile
++	Addresses     map[string][]string `toml:"addresses"`      // sunucu adı -> IP listesi (ilk çalışan kullanılır)
++}
++
++// LBStrategyFailover only exists to satisfy the LBStrategy interface; selection happens in Failover.
++type LBStrategyFailover struct{}
++
++func (LBStrategyFailover) getCandidate(int) int                { return 0 }
++func (LBStrategyFailover) getActiveCount(serversCount int) int { return serversCount }
++
++type failoverServer struct {
++	info      *ServerInfo
++	addrs     []string // host:port
++	up        bool     // yeni sorgular için kullanılabilir
++	down      bool     // yoklamayla doğrulanmış arıza
++	reason    string
++	rtt       float64 // yumuşatılmış yoklama gecikmesi (ms)
++	addr      string  // son başarılı bağlantının adresi
++	backoff   time.Duration
++	nextProbe time.Time
++	probing   bool
++	downSince time.Time
++	fresh     bool      // yeni ağda ilk yoklama: eski ağdaki arıza kaydı geçersiz
++	lastUse   time.Time // duvar saati: cihaz uykudayken de ilerler
++	queries   uint64
++	failures  uint64
++	flaps     []time.Time
++	refusals  []time.Time // sunucunun geri çevirdiği (REFUSED) sorgular
++	coolUntil time.Time   // çok sorgu geri çevirdi, kısa süre öncelik verme
++	transport atomic.Pointer[http.Transport]
++}
++
++// Failover tracks the health of every configured server and picks the one to use.
++type Failover struct {
++	mu        sync.Mutex
++	proxy     *Proxy
++	cfg       FailoverConfig
++	servers   []*failoverServer
++	primary   *failoverServer // en hızlı sunucu; geçici olarak kapalı olabilir
++	active    string
++	lastQuery time.Time
++	kick      chan struct{}
++	netEpoch  uint64
++	netCtx    context.Context
++	netCancel context.CancelFunc
++	rootCAs   *x509.CertPool
++	stateFile *os.File
++	stateMu   sync.Mutex
++	blocked   *atomic.Uint64
++}
++
++// rebindBlocked counts responses rejected by the block_ip plugin.
++var rebindBlocked atomic.Uint64
++
++func NewFailover(proxy *Proxy, cfg FailoverConfig) (*Failover, error) {
++	if cfg.ProbeInterval <= 0 {
++		cfg.ProbeInterval = 300
++	}
++	if cfg.RetryMin <= 0 {
++		cfg.RetryMin = 2
++	}
++	if cfg.RetryMax < cfg.RetryMin {
++		cfg.RetryMax = max(30, cfg.RetryMin)
++	}
++	f := &Failover{proxy: proxy, cfg: cfg, kick: make(chan struct{}, 1), blocked: &rebindBlocked}
++	f.netCtx, f.netCancel = context.WithCancel(context.Background())
++	pool, err := x509.SystemCertPool()
++	if err != nil {
++		return nil, fmt.Errorf("Unable to load the system CA store: [%v]", err)
++	}
++	f.rootCAs = pool
++	for _, rs := range proxy.registeredServers {
++		if rs.stamp.Proto != stamps.StampProtoTypeDoH {
++			return nil, fmt.Errorf("[%s]: the failover strategy only supports DoH servers", rs.name)
++		}
++		host, port := ExtractHostAndPort(rs.stamp.ProviderName, 443)
++		s := &failoverServer{up: true}
++		list := cfg.Addresses[rs.name]
++		if len(list) == 0 && rs.stamp.ServerAddrStr != "" {
++			ip, _ := ExtractHostAndPort(rs.stamp.ServerAddrStr, 443)
++			list = []string{ip}
++		}
++		for _, a := range list {
++			ip := ParseIP(a)
++			if ip == nil {
++				return nil, fmt.Errorf("[%s]: [%s] is not an IP address", rs.name, a)
++			}
++			s.addrs = append(s.addrs, net.JoinHostPort(ip.String(), strconv.Itoa(port)))
++		}
++		if len(s.addrs) == 0 {
++			return nil, fmt.Errorf("[%s]: at least one IP address is required", rs.name)
++		}
++		s.info = &ServerInfo{
++			Proto: stamps.StampProtoTypeDoH, Name: rs.name, HostName: host, Timeout: proxy.timeout,
++			URL: &url.URL{Scheme: "https", Host: rs.stamp.ProviderName, Path: rs.stamp.Path},
++			rtt: ewma.NewMovingAverage(RTTEwmaDecay),
++		}
++		s.transport.Store(f.newTransport(s))
++		f.servers = append(f.servers, s)
++	}
++	if len(f.servers) == 0 {
++		return nil, errors.New("No servers configured")
++	}
++	if fd, err := strconv.Atoi(os.Getenv(failoverStateFDEnv)); err == nil && fd > 2 {
++		syscall.CloseOnExec(fd)
++		f.stateFile = os.NewFile(uintptr(fd), "state")
++	}
++	return f, nil
++}
++
++func (f *Failover) newTransport(s *failoverServer) *http.Transport {
++	t := &http.Transport{
++		DisableCompression: true,
++		MaxIdleConns:       4,
++		// Bağlantıyı ayakta tutmak için düzenli sinyal (TCP keepalive, HTTP/2 PING) gönderilmez: mobil
++		// radyoyu boşuna uyandırır. Uzun süre kullanılmayan bağlantı kapatılır, gerekince yenisi kurulur.
++		IdleConnTimeout:        failoverStaleAfter,
++		MaxResponseHeaderBytes: MaxHTTPResponseHeaderBytes,
++		Protocols:              new(http.Protocols),
++		DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
++			return f.dialTLS(ctx, s)
++		},
++	}
++	t.Protocols.SetHTTP1(true)
++	t.Protocols.SetHTTP2(true)
++	return t
++}
++
++// dialTLS races the addresses of a server, 300 ms apart, and returns the first completed TLS session.
++// The last address that worked goes first.
++func (f *Failover) dialTLS(ctx context.Context, s *failoverServer) (net.Conn, error) {
++	f.mu.Lock()
++	addrs := slices.Clone(s.addrs)
++	if i := slices.Index(addrs, s.addr); i > 0 {
++		addrs[0], addrs[i] = addrs[i], addrs[0]
++	}
++	f.mu.Unlock()
++	ctx, cancel := context.WithTimeout(ctx, failoverProbeTimeout)
++	defer cancel()
++	type result struct {
++		conn *tls.Conn
++		addr string
++		err  error
++	}
++	results := make(chan result, len(addrs))
++	dial := func(addr string) {
++		d := tls.Dialer{
++			NetDialer: &net.Dialer{KeepAlive: -1},
++			Config:    &tls.Config{ServerName: s.info.HostName, RootCAs: f.rootCAs, MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}},
++		}
++		c, err := d.DialContext(ctx, "tcp", addr)
++		if err != nil {
++			results <- result{nil, addr, err}
++			return
++		}
++		results <- result{c.(*tls.Conn), addr, nil}
++	}
++	next, pending := 0, 0
++	launch := func() {
++		if next < len(addrs) {
++			go dial(addrs[next])
++			next++
++			pending++
++		}
++	}
++	launch()
++	timer := time.NewTimer(failoverDialStagger)
++	defer timer.Stop()
++	var firstErr error
++	for pending > 0 {
++		select {
++		case <-timer.C:
++			launch()
++			timer.Reset(failoverDialStagger)
++		case r := <-results:
++			pending--
++			if r.err != nil {
++				if firstErr == nil {
++					firstErr = r.err
++				}
++				launch()
++				continue
++			}
++			f.mu.Lock()
++			s.addr = r.addr
++			f.mu.Unlock()
++			if n := pending; n > 0 {
++				go func() { // yarışı kaybeden bağlantıları kapat
++					for range n {
++						if l := <-results; l.conn != nil {
++							l.conn.Close()
++						}
++					}
++				}()
++			}
++			return r.conn, nil
++		}
++	}
++	return nil, firstErr
++}
++
++func (f *Failover) post(s *failoverServer, body []byte, timeout time.Duration) ([]byte, error) {
++	wall := time.Now().Round(0)
++	f.mu.Lock()
++	base := f.netCtx
++	stale := wall.Sub(s.lastUse) > failoverStaleAfter
++	s.lastUse = wall
++	f.mu.Unlock()
++	if stale { // uzun sessizlik ya da uyku: karşı tarafın çoktan kapattığı bağlantıda zaman kaybetme
++		s.transport.Load().CloseIdleConnections()
++	}
++	ctx, cancel := context.WithTimeout(base, timeout)
++	defer cancel()
++	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.info.URL.String(), bytes.NewReader(body))
++	if err != nil {
++		return nil, err
++	}
++	req.Header.Set("Content-Type", "application/dns-message")
++	req.Header.Set("Accept", "application/dns-message")
++	req.Header["User-Agent"] = []string{""}
++	// Boş değer: Go bayat bir bağlantıda isteği kendisi yineler, başlık karşıya gönderilmez.
++	req.Header["Idempotency-Key"] = []string{}
++	transport := s.transport.Load()
++	resp, err := transport.RoundTrip(req)
++	if err != nil {
++		if cause := context.Cause(ctx); cause != nil && errors.Is(cause, context.DeadlineExceeded) {
++			// Bağlantı sessizce kopmuş olabilir: sonraki deneme yeni bağlantıyla yapılsın.
++			s.transport.CompareAndSwap(transport, f.newTransport(s))
++			return nil, fmt.Errorf("timeout after %v", timeout)
++		}
++		return nil, err
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode != http.StatusOK {
++		return nil, fmt.Errorf("HTTP status %d", resp.StatusCode)
++	}
++	if resp.TLS == nil || !resp.TLS.HandshakeComplete {
++		return nil, errors.New("TLS handshake not completed")
++	}
++	data, err := io.ReadAll(io.LimitReader(resp.Body, int64(MaxDNSPacketSize)+1))
++	if err != nil {
++		return nil, err
++	}
++	if len(data) < MinDNSPacketSize || len(data) > MaxDNSPacketSize {
++		return nil, errors.New("invalid DNS response size")
++	}
++	return data, nil
++}
++
++func failoverProbePacket(name string, qtype uint16) *dns.Msg {
++	msg := dns.NewMsg(name, qtype)
++	msg.RecursionDesired = true
++	msg.UDPSize = uint16(MaxDNSPacketSize)
++	msg.Security = true // DO: DNSSEC istiyoruz
++	msg.AuthenticatedData = true
++	pad := make([]byte, 32)
++	_, _ = crand.Read(pad)
++	msg.Pseudo = append(msg.Pseudo, &dns.PADDING{Padding: hex.EncodeToString(pad)})
++	if err := msg.Pack(); err != nil {
++		dlog.Fatal(err)
++	}
++	return msg
++}
++
++// check runs one full probe: reachability, honest NXDOMAIN, DNSSEC validation, latency on a warm connection.
++func (f *Failover) check(s *failoverServer) (float64, error) {
++	ask := func(q *dns.Msg) (*dns.Msg, time.Duration, error) {
++		start := time.Now()
++		data, err := f.post(s, q.Data, failoverProbeTimeout)
++		took := time.Since(start)
++		if err != nil {
++			return nil, 0, err
++		}
++		m := &dns.Msg{Data: data}
++		if err := m.Unpack(); err != nil {
++			return nil, 0, err
++		}
++		return m, took, validateResponseForQuery(q, m)
++	}
++	label := make([]byte, 16)
++	for i := range label {
++		label[i] = byte('a' + rand.Intn(26))
++	}
++	nx, _, err := ask(failoverProbePacket(string(label)+".test.dnscrypt.", dns.TypeA))
++	if err != nil {
++		return 0, err
++	}
++	if nx.Rcode != dns.RcodeNameError {
++		return 0, fmt.Errorf("lying resolver (rcode %d for a nonexistent name)", nx.Rcode)
++	}
++	root, took, err := ask(failoverProbePacket(".", dns.TypeNS))
++	if err != nil {
++		return 0, err
++	}
++	if f.cfg.RequireDNSSEC && !root.AuthenticatedData {
++		return 0, errors.New("server does not validate DNSSEC (no AD bit)")
++	}
++	return float64(took.Microseconds()) / 1000, nil
++}
++
++func (f *Failover) attemptTimeout(s *failoverServer) time.Duration {
++	f.mu.Lock()
++	rtt := s.rtt
++	f.mu.Unlock()
++	return min(max(time.Duration(6*rtt+800)*time.Millisecond, 1500*time.Millisecond), 4*time.Second)
++}
++
++// pickLocked returns the fastest usable server that has not been tried yet.
++func (f *Failover) pickLocked(tried []*failoverServer) *failoverServer {
++	now := time.Now()
++	if p := f.primary; p != nil && p.up && now.After(p.coolUntil) && !slices.Contains(tried, p) {
++		return p
++	}
++	var best, cooling, suspect *failoverServer
++	for _, s := range f.servers {
++		switch {
++		case slices.Contains(tried, s):
++		case s.up && now.After(s.coolUntil):
++			if best == nil || s.rtt < best.rtt {
++				best = s
++			}
++		case s.up:
++			if cooling == nil || s.rtt < cooling.rtt {
++				cooling = s
++			}
++		case !s.down && suspect == nil:
++			suspect = s // henüz doğrulanmamış arıza: hiçbir şey kalmadıysa dene
++		}
++	}
++	for _, s := range []*failoverServer{best, cooling, suspect} {
++		if s != nil {
++			return s
++		}
++	}
++	if len(tried) > 0 {
++		return nil
++	}
++	if f.primary != nil {
++		return f.primary
++	}
++	return f.servers[0]
++}
++
++// current is used by getOne() so that the plugins can pad the query for DoH.
++func (f *Failover) current() *ServerInfo {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	return f.pickLocked(nil).info
++}
++
++// hedgeDelay: bu süre içinde yanıt gelmezse yedeğe de sorulur.
++func (f *Failover) hedgeDelay(s *failoverServer) time.Duration {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	return min(max(time.Duration(3*s.rtt+150)*time.Millisecond, 250*time.Millisecond), 800*time.Millisecond)
++}
++
++// refused, sunucunun geri çevirdiği sorguyu kaydeder. Tek tük olması doğaldır; art arda gelirse
++// (hız sınırı) sunucuya kısa süre öncelik verilmez.
++func (f *Failover) refused(s *failoverServer) {
++	now := time.Now()
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	s.failures++
++	s.refusals = append(slices.DeleteFunc(s.refusals, func(t time.Time) bool { return now.Sub(t) > 10*time.Second }), now)
++	if len(s.refusals) >= 3 {
++		s.refusals = nil
++		s.coolUntil = now.Add(failoverCoolDown)
++	}
++}
++
++// exchange sends a query to the fastest server and moves on to the next one on failure. With hedging,
++// the next server is also asked when the first one is slow; the first good answer wins.
++func (f *Failover) exchange(pluginsState *PluginsState, query []byte) (*ServerInfo, []byte, error) {
++	tid := TransactionID(query)
++	body := slices.Clone(query)
++	SetTransactionID(body, 0)
++	now := time.Now()
++	f.mu.Lock()
++	f.lastQuery = now
++	due := false
++	for _, s := range f.servers {
++		due = due || now.After(s.nextProbe)
++	}
++	f.mu.Unlock()
++	if due {
++		f.wake()
++	}
++	type reply struct {
++		s        *failoverServer
++		data     []byte
++		err      error
++		refused  bool
++		switched bool // sorgu sürerken ağ değişti: sunucunun suçu değil
++	}
++	replies := make(chan reply, 4*len(f.servers))
++	var tried []*failoverServer
++	pending, restarts := 0, 0
++	launch := func() {
++		f.mu.Lock()
++		s := f.pickLocked(tried)
++		epoch := f.netEpoch
++		f.mu.Unlock()
++		if s == nil {
++			return
++		}
++		tried = append(tried, s)
++		pending++
++		go func() {
++			r := reply{s: s}
++			r.data, r.err = f.post(s, body, f.attemptTimeout(s))
++			f.mu.Lock()
++			r.switched = epoch != f.netEpoch
++			f.mu.Unlock()
++			switch {
++			case r.err == nil && r.data[3]&0x0f == dns.RcodeRefused:
++				r.refused = true
++				f.refused(s)
++			case r.err == nil:
++				f.noteSuccess(s)
++			case !r.switched:
++				f.noteFailure(s, r.err)
++			}
++			replies <- r
++		}()
++	}
++	launch()
++	var hedge <-chan time.Time
++	if f.cfg.Hedge && len(f.servers) > 1 {
++		timer := time.NewTimer(f.hedgeDelay(tried[0]))
++		defer timer.Stop()
++		hedge = timer.C
++	}
++	var last reply
++	for pending > 0 {
++		select {
++		case <-hedge:
++			hedge = nil
++			launch()
++		case r := <-replies:
++			pending--
++			if r.err == nil && !r.refused {
++				SetTransactionID(r.data, tid)
++				pluginsState.serverName = r.s.info.Name
++				return r.s.info, r.data, nil
++			}
++			if r.err != nil || last.data == nil {
++				last = r
++			}
++			if r.switched && restarts < 2 {
++				restarts++
++				tried = nil
++			}
++			launch()
++		}
++	}
++	if stale, ok := serveStale(pluginsState); ok {
++		return f.current(), stale, nil
++	}
++	if last.refused {
++		SetTransactionID(last.data, tid)
++		pluginsState.serverName = last.s.info.Name
++		return last.s.info, last.data, nil
++	}
++	pluginsState.returnCode = PluginsReturnCodeNetworkError
++	pluginsState.ApplyLoggingPlugins(&f.proxy.pluginsGlobals)
++	return nil, nil, last.err
++}
++
++func (f *Failover) noteSuccess(s *failoverServer) {
++	f.mu.Lock()
++	s.queries++
++	recovered := !s.up && !s.down
++	if recovered {
++		s.up, s.reason = true, ""
++	}
++	f.mu.Unlock()
++	if recovered {
++		f.publish()
++	}
++}
++
++func (f *Failover) noteFailure(s *failoverServer, err error) {
++	f.mu.Lock()
++	s.failures++
++	wasUp := s.up
++	if wasUp {
++		s.up, s.reason = false, err.Error()
++		s.nextProbe, s.backoff = time.Time{}, 0
++	}
++	f.mu.Unlock()
++	if wasUp {
++		dlog.Noticef("[%s] failed (%v), switching to the next server", s.info.Name, err)
++		f.wake()
++		f.publish()
++	}
++}
++
++func (f *Failover) wake() {
++	select {
++	case f.kick <- struct{}{}:
++	default:
++	}
++}
++
++// resetNetwork is called when the device switches networks: stale connections are dropped and all servers are re-probed.
++func (f *Failover) resetNetwork() {
++	f.mu.Lock()
++	f.netEpoch++
++	f.netCancel()
++	f.netCtx, f.netCancel = context.WithCancel(context.Background())
++	for _, s := range f.servers {
++		old := s.transport.Swap(f.newTransport(s))
++		go old.CloseIdleConnections()
++		s.nextProbe, s.backoff, s.probing, s.flaps = time.Time{}, 0, false, nil
++		s.fresh = true
++	}
++	f.lastQuery = time.Now()
++	f.mu.Unlock()
++	f.wake()
++}
++
++func (f *Failover) probe(s *failoverServer, epoch uint64) {
++	rtt, err := f.check(s)
++	f.mu.Lock()
++	wasDown := s.down && !s.fresh
++	f.mu.Unlock()
++	if err == nil && wasDown {
++		// Bir kez yanıt vermesi yetmez: kısa bir arayla ikinci kez de doğrula.
++		time.Sleep(700 * time.Millisecond)
++		rtt, err = f.check(s)
++	}
++	now := time.Now()
++	f.mu.Lock()
++	if epoch != f.netEpoch {
++		f.mu.Unlock()
++		return // ağ bu arada değişti, sonuç geçersiz
++	}
++	s.probing, s.fresh = false, false
++	if err != nil {
++		if !s.down {
++			dlog.Warnf("[%s] is down: %v", s.info.Name, err)
++			s.flaps = append(s.flaps, now)
++			s.downSince = now
++		}
++		s.up, s.down, s.reason = false, true, err.Error()
++		limit := time.Duration(f.cfg.RetryMax) * time.Second
++		if now.Sub(s.downSince) > 5*time.Minute && f.othersUpLocked(s) {
++			limit = max(limit, 2*time.Minute) // uzun arıza: diğerleri çalışırken pili boşa harcama
++		}
++		s.backoff = min(max(s.backoff*2, time.Duration(f.cfg.RetryMin)*time.Second), limit)
++		s.nextProbe = now.Add(s.backoff)
++	} else {
++		s.flaps = slices.DeleteFunc(s.flaps, func(t time.Time) bool { return now.Sub(t) > failoverFlapWindow })
++		if hold := f.flapHold(s); f.othersUpLocked(s) && s.down && len(s.flaps) > 0 && now.Sub(s.flaps[len(s.flaps)-1]) < hold {
++			// Sürekli gidip gelen sunucuya hemen geri dönme.
++			s.nextProbe = s.flaps[len(s.flaps)-1].Add(hold)
++			s.reason = fmt.Sprintf("unstable, held until %s", s.nextProbe.Format("15:04:05"))
++			f.mu.Unlock()
++			f.wake()
++			f.publish()
++			return
++		}
++		if s.down {
++			dlog.Noticef("[%s] is back - rtt: %.0f ms", s.info.Name, rtt)
++			s.rtt = rtt
++		} else if s.rtt == 0 {
++			s.rtt = rtt
++		} else {
++			s.rtt = 0.5*s.rtt + 0.5*rtt
++		}
++		s.up, s.down, s.reason, s.backoff = true, false, "", 0
++		s.nextProbe = now.Add(time.Duration(f.cfg.ProbeInterval) * time.Second)
++	}
++	f.rankLocked()
++	standby := f.pickLocked(nil) != s
++	f.mu.Unlock()
++	if standby { // yedeklerin bağlantısını açık tutma: karşı taraf sonradan kapatınca radyo boşuna uyanır
++		s.transport.Load().CloseIdleConnections()
++	}
++	f.wake() // zamanlayıcı yeni nextProbe değerine göre kurulsun
++	f.publish()
++}
++
++func (f *Failover) othersUpLocked(s *failoverServer) bool {
++	return slices.ContainsFunc(f.servers, func(o *failoverServer) bool { return o != s && o.up && o.rtt > 0 })
++}
++
++func (f *Failover) flapHold(s *failoverServer) time.Duration {
++	n := len(s.flaps)
++	if n < 3 {
++		return 0
++	}
++	return min(time.Duration(1<<(n-3))*15*time.Second, 4*time.Minute)
++}
++
++// rankLocked elects the fastest server. A server that is temporarily down keeps its rank, so
++// traffic returns to it as soon as it recovers; near-ties do not cause a switch.
++func (f *Failover) rankLocked() {
++	var best *failoverServer
++	for _, s := range f.servers {
++		if s.rtt > 0 && s.up && (best == nil || s.rtt < best.rtt) {
++			best = s
++		}
++	}
++	if best == nil {
++		return
++	}
++	p := f.primary
++	if p == nil || p.rtt == 0 || (best != p && best.rtt < p.rtt*0.85-1) {
++		f.primary = best
++	}
++}
++
++func (f *Failover) loop() {
++	timer := time.NewTimer(0)
++	defer timer.Stop()
++	for {
++		select {
++		case <-f.kick:
++		case <-timer.C:
++		}
++		now := time.Now()
++		wait := time.Hour
++		f.mu.Lock()
++		// Telefon boştayken radyoyu uyandırma: sağlıklı sunucular yalnızca kullanım varken yeniden ölçülür.
++		busy := now.Sub(f.lastQuery) < time.Duration(f.cfg.ProbeInterval)*time.Second
++		for _, s := range f.servers {
++			if s.probing {
++				continue
++			}
++			if !s.nextProbe.After(now) {
++				if !busy && s.rtt > 0 && (s.up || f.othersUpLocked(s)) {
++					continue // sıradaki sorgu gelince exchange() uyandırır
++				}
++				s.probing = true
++				go f.probe(s, f.netEpoch)
++			} else {
++				wait = min(wait, s.nextProbe.Sub(now))
++			}
++		}
++		f.mu.Unlock()
++		timer.Reset(max(wait, 100*time.Millisecond))
++	}
++}
++
++func (f *Failover) start() {
++	f.mu.Lock()
++	f.lastQuery = time.Now()
++	f.mu.Unlock()
++	sig := make(chan os.Signal, 1)
++	signal.Notify(sig, syscall.SIGUSR1)
++	go func() {
++		for range sig {
++			dlog.Notice("Network change: reconnecting to all servers")
++			f.resetNetwork()
++		}
++	}()
++	f.publish()
++	go f.loop()
++	go func() { // sayaçlar için seyrek güncelleme
++		var last uint64
++		for range time.Tick(30 * time.Second) {
++			f.mu.Lock()
++			var n uint64
++			for _, s := range f.servers {
++				n += s.queries + s.failures
++			}
++			f.mu.Unlock()
++			if n != last {
++				last = n
++				f.publish()
++			}
++		}
++	}()
++}
++
++type failoverServerState struct {
++	Name     string  `json:"name"`
++	Host     string  `json:"host"`
++	Addr     string  `json:"addr"`
++	Up       bool    `json:"up"`
++	RTT      float64 `json:"rtt_ms"`
++	Reason   string  `json:"reason,omitempty"`
++	Queries  uint64  `json:"queries"`
++	Failures uint64  `json:"failures"`
++}
++
++type failoverState struct {
++	Healthy bool                  `json:"healthy"`
++	Ready   bool                  `json:"ready"`
++	Active  string                `json:"active"`
++	Fastest string                `json:"fastest"`
++	Rebind  uint64                `json:"rebind_blocked"`
++	Servers []failoverServerState `json:"servers"`
++}
++
++// publish writes the current state as one JSON line to the supervisor.
++func (f *Failover) publish() {
++	f.stateMu.Lock()
++	defer f.stateMu.Unlock()
++	f.mu.Lock()
++	st := failoverState{Rebind: f.blocked.Load()}
++	for _, s := range f.servers {
++		st.Healthy = st.Healthy || (s.rtt > 0 && !s.down)
++		st.Ready = st.Ready || s.rtt > 0 || s.down
++		st.Servers = append(st.Servers, failoverServerState{
++			Name: s.info.Name, Host: s.info.HostName, Addr: s.addr, Up: s.up && s.rtt > 0, RTT: float64(int(s.rtt*10)) / 10,
++			Reason: s.reason, Queries: s.queries, Failures: s.failures,
++		})
++	}
++	if f.primary != nil {
++		st.Fastest = f.primary.info.Name
++	}
++	if st.Healthy {
++		st.Active = f.pickLocked(nil).info.Name
++	}
++	changed := st.Active != f.active
++	f.active = st.Active
++	f.mu.Unlock()
++	if changed && st.Active != "" {
++		dlog.Noticef("Active server: %s", st.Active)
++	} else if changed {
++		dlog.Error("No server is reachable")
++	}
++	if f.stateFile != nil {
++		if line, err := json.Marshal(st); err == nil {
++			_, _ = f.stateFile.Write(append(line, '\n'))
++		}
++	}
++}
++
++type speedResult struct {
++	Name  string  `json:"name"`
++	RTT   float64 `json:"rtt_ms"`
++	Error string  `json:"error,omitempty"`
++}
++
++// failoverSpeedTest measures every configured server once and prints the results as a JSON array.
++func failoverSpeedTest(proxy *Proxy) error {
++	f, err := NewFailover(proxy, proxy.failoverConfig)
++	if err != nil {
++		return err
++	}
++	results := make([]speedResult, len(f.servers))
++	slots := make(chan struct{}, 3)
++	var wg sync.WaitGroup
++	for i, s := range f.servers {
++		wg.Go(func() {
++			slots <- struct{}{}
++			defer func() { <-slots }()
++			results[i].Name = s.info.Name
++			rtt, err := f.check(s) // bağlantı, dürüst yanıt ve DNSSEC denetimi
++			samples := []float64{rtt}
++			for range 4 {
++				if err != nil {
++					break
++				}
++				start := time.Now()
++				if _, err = f.post(s, failoverProbePacket(".", dns.TypeNS).Data, failoverProbeTimeout); err == nil {
++					samples = append(samples, float64(time.Since(start).Microseconds())/1000)
++				}
++			}
++			if err != nil {
++				results[i].Error = err.Error()
++				return
++			}
++			slices.Sort(samples)
++			results[i].RTT = samples[len(samples)/2]
++		})
++	}
++	wg.Wait()
++	return json.NewEncoder(os.Stdout).Encode(results)
++}
+diff --git a/dnscrypt-proxy/main.go b/dnscrypt-proxy/main.go
+index d87561f..25ca85d 100644
+--- a/dnscrypt-proxy/main.go
++++ b/dnscrypt-proxy/main.go
+@@ -13,7 +13,7 @@
+ )
+ 
+ const (
+-	AppVersion            = "2.1.22"
++	AppVersion            = "2.1.22-dnsguard1"
+ 	DefaultConfigFileName = "dnscrypt-proxy.toml"
+ )
+ 
+diff --git a/dnscrypt-proxy/plugin_block_ip.go b/dnscrypt-proxy/plugin_block_ip.go
+index 6b08ca7..0397785 100644
+--- a/dnscrypt-proxy/plugin_block_ip.go
++++ b/dnscrypt-proxy/plugin_block_ip.go
+@@ -4,9 +4,12 @@
+ 	"errors"
+ 	"io"
+ 	"net"
++	"net/netip"
++	"slices"
+ 	"sync"
+ 
+ 	"codeberg.org/miekg/dns"
++	"codeberg.org/miekg/dns/svcb"
+ 	iradix "github.com/hashicorp/go-immutable-radix/v2"
+ 	"github.com/jedisct1/dlog"
+ 	"github.com/k-sone/critbitgo"
+@@ -135,6 +138,38 @@ func (plugin *PluginBlockIP) SetConfigWatcher(watcher *ConfigWatcher) {
+ 	plugin.configWatcher = watcher
+ }
+ 
++// answerIPs returns every address a client could connect to: A, AAAA, and the
++// ipv4hint/ipv6hint parameters of SVCB and HTTPS records.
++func answerIPs(answers []dns.RR) []netip.Addr {
++	ips := make([]netip.Addr, 0, len(answers))
++	addHints := func(pairs []svcb.Pair) {
++		for _, pair := range pairs {
++			switch hint := pair.(type) {
++			case *svcb.IPV4HINT:
++				ips = append(ips, hint.Hint...)
++			case *svcb.IPV6HINT:
++				ips = append(ips, hint.Hint...)
++			}
++		}
++	}
++	for _, answer := range answers {
++		if answer.Header().Class != dns.ClassINET {
++			continue
++		}
++		switch rr := answer.(type) {
++		case *dns.A:
++			ips = append(ips, rr.A.Addr)
++		case *dns.AAAA:
++			ips = append(ips, rr.AAAA.Addr)
++		case *dns.SVCB:
++			addHints(rr.Value)
++		case *dns.HTTPS:
++			addHints(rr.Value)
++		}
++	}
++	return ips
++}
++
+ func (plugin *PluginBlockIP) Eval(pluginsState *PluginsState, msg *dns.Msg) error {
+ 	if pluginsState.sessionData["whitelisted"] != nil {
+ 		return nil
+@@ -145,23 +180,21 @@ func (plugin *PluginBlockIP) Eval(pluginsState *PluginsState, msg *dns.Msg) erro
+ 		return nil
+ 	}
+ 
++	// 0.0.0.0 and :: only: the resolver itself blocked this name (ads, malware...). Turn it into an
++	// empty answer, which is safe for clients and, unlike a rejected response, can be cached.
++	if ips := answerIPs(answers); len(ips) > 0 && !slices.ContainsFunc(ips, func(ip netip.Addr) bool { return !ip.Unmap().IsUnspecified() }) {
++		msg.Answer = nil
++		return nil
++	}
++
+ 	reject, reason, ipStr := false, "", ""
+ 
+ 	// Use read lock for thread-safe access to configuration
+ 	plugin.rwLock.RLock()
+ 	defer plugin.rwLock.RUnlock()
+ 
+-	for _, answer := range answers {
+-		header := answer.Header()
+-		rrtype := dns.RRToType(answer)
+-		if header.Class != dns.ClassINET || (rrtype != dns.TypeA && rrtype != dns.TypeAAAA) {
+-			continue
+-		}
+-		if rrtype == dns.TypeA {
+-			ipStr = answer.(*dns.A).A.Addr.String()
+-		} else if rrtype == dns.TypeAAAA {
+-			ipStr = answer.(*dns.AAAA).AAAA.Addr.Unmap().String() // IPv4-mapped IPv6 addresses are converted to IPv4
+-		}
++	for _, ip := range answerIPs(answers) {
++		ipStr = ip.Unmap().String() // IPv4-mapped IPv6 addresses are converted to IPv4
+ 		if _, found := plugin.blockedIPs[ipStr]; found {
+ 			reject, reason = true, ipStr
+ 			break
+@@ -181,6 +214,7 @@ func (plugin *PluginBlockIP) Eval(pluginsState *PluginsState, msg *dns.Msg) erro
+ 	}
+ 
+ 	if reject {
++		rebindBlocked.Add(1)
+ 		pluginsState.action = PluginsActionReject
+ 		pluginsState.returnCode = PluginsReturnCodeReject
+ 		if plugin.logger != nil {
+diff --git a/dnscrypt-proxy/plugin_cache.go b/dnscrypt-proxy/plugin_cache.go
+index 29564de..ec5d10c 100644
+--- a/dnscrypt-proxy/plugin_cache.go
++++ b/dnscrypt-proxy/plugin_cache.go
+@@ -4,6 +4,7 @@
+ 	"crypto/sha512"
+ 	"encoding/binary"
+ 	"fmt"
++	"sync"
+ 	"time"
+ 
+ 	"codeberg.org/miekg/dns"
+@@ -60,7 +61,38 @@ func computeCacheKey(pluginsState *PluginsState, msg *dns.Msg) [32]byte {
+ 
+ // ---
+ 
+-type PluginCache struct{}
++type PluginCache struct {
++	proxy      *Proxy
++	refreshing sync.Map // arka planda yenilenen anahtarlar
++}
++
++const (
++	serveExpiredMaxAge = 12 * time.Hour   // bundan eski yanıt bekletmeden verilmez
++	serveExpiredTTL    = 30 * time.Second // istemci bu süre sonra yeniden sorar ve yenisini alır
++	refreshClientProto = "refresh"
++)
++
++// refresh repeats the query in the background so that the cache gets a fresh answer.
++func (plugin *PluginCache) refresh(cacheKey [32]byte, msg *dns.Msg) {
++	if _, busy := plugin.refreshing.LoadOrStore(cacheKey, true); busy {
++		return
++	}
++	query := dns.NewMsg(msg.Question[0].Header().Name, dns.RRToType(msg.Question[0]))
++	if query == nil {
++		plugin.refreshing.Delete(cacheKey)
++		return
++	}
++	query.RecursionDesired = true
++	query.UDPSize, query.Security, query.CheckingDisabled = msg.UDPSize, msg.Security, msg.CheckingDisabled
++	if err := query.Pack(); err != nil {
++		plugin.refreshing.Delete(cacheKey)
++		return
++	}
++	go func() {
++		defer plugin.refreshing.Delete(cacheKey)
++		plugin.proxy.processIncomingQuery(refreshClientProto, plugin.proxy.xTransport.mainProto, query.Data, nil, nil, time.Now(), false)
++	}()
++}
+ 
+ func (plugin *PluginCache) Name() string {
+ 	return "cache"
+@@ -71,6 +103,7 @@ func (plugin *PluginCache) Description() string {
+ }
+ 
+ func (plugin *PluginCache) Init(proxy *Proxy) error {
++	plugin.proxy = proxy
+ 	return initCachedResponses(proxy.cacheSize)
+ }
+ 
+@@ -98,6 +131,16 @@ func (plugin *PluginCache) Eval(pluginsState *PluginsState, msg *dns.Msg) error
+ 	synth.Response = true
+ 	synth.Question = msg.Question
+ 
++	if now := time.Now(); now.After(expiration) && plugin.proxy.failoverConfig.ServeExpired &&
++		pluginsState.clientProto != refreshClientProto && len(synth.Answer) > 0 && now.Sub(expiration) < serveExpiredMaxAge {
++		plugin.refresh(cacheKey, msg)
++		updateTTL(synth, now.Add(serveExpiredTTL))
++		pluginsState.synthResponse = synth
++		pluginsState.action = PluginsActionSynth
++		pluginsState.cacheHit = true
++		return nil
++	}
++
+ 	if time.Now().After(expiration) {
+ 		expiration2 := time.Now().Add(StaleResponseTTL)
+ 		updateTTL(synth, expiration2)
+diff --git a/dnscrypt-proxy/proxy.go b/dnscrypt-proxy/proxy.go
+index 13ca968..8772602 100644
+--- a/dnscrypt-proxy/proxy.go
++++ b/dnscrypt-proxy/proxy.go
+@@ -13,6 +13,7 @@
+ 	"sync/atomic"
+ 	"time"
+ 
++	"codeberg.org/miekg/dns"
+ 	"github.com/jedisct1/dlog"
+ 	clocksmith "github.com/jedisct1/go-clocksmith"
+ 	stamps "github.com/jedisct1/go-dnsstamps"
+@@ -118,6 +119,8 @@ type Proxy struct {
+ 	ipCryptConfig                 *IPCryptConfig
+ 	udpConnPool                   *UDPConnPool
+ 	netMonitor                    *networkMonitor
++	failover                      *Failover
++	failoverConfig                FailoverConfig
+ }
+ 
+ func (proxy *Proxy) registerUDPListener(conn *net.UDPConn) {
+@@ -291,7 +294,9 @@ func (proxy *Proxy) StartProxy() {
+ 	if err := proxy.initDNSCryptClientKey(); err != nil {
+ 		dlog.Fatal(err)
+ 	}
+-	go proxy.netMonitor.start(context.Background(), defaultNetworkMonitorInterval)
++	if _, ok := proxy.serversInfo.lbStrategy.(LBStrategyFailover); !ok { // only useful to rotate DNSCrypt keys
++		go proxy.netMonitor.start(context.Background(), defaultNetworkMonitorInterval)
++	}
+ 
+ 	// Initialize and start the monitoring UI if enabled
+ 	if proxy.monitoringUI.Enabled {
+@@ -314,6 +319,13 @@ func (proxy *Proxy) StartProxy() {
+ 		proxy.monitoringMu.Unlock()
+ 	}
+ 
++	if _, ok := proxy.serversInfo.lbStrategy.(LBStrategyFailover); ok {
++		failover, err := NewFailover(proxy, proxy.failoverConfig)
++		if err != nil {
++			dlog.Fatal(err)
++		}
++		proxy.failover = failover
++	}
+ 	proxy.xTransport.internalResolverReady.Store(false)
+ 	proxy.xTransport.setInternalResolvers(proxy.listenAddresses)
+ 	proxy.startAcceptingClients()
+@@ -326,6 +338,10 @@ func (proxy *Proxy) StartProxy() {
+ 			dlog.Fatal(err)
+ 		}
+ 	}
++	if proxy.failover != nil {
++		proxy.failover.start()
++		return
++	}
+ 	liveServers, err := proxy.serversInfo.refresh(proxy)
+ 	if liveServers > 0 {
+ 		proxy.certIgnoreTimestamp = false
+@@ -879,7 +895,7 @@ func (proxy *Proxy) processIncomingQuery(
+ 		func() (*ServerInfo, bool) {
+ 			// Only get server info once when actually needed
+ 			if serverInfo == nil {
+-				serverInfo = proxy.serversInfo.getOne()
++				serverInfo = proxy.getServer()
+ 				if serverInfo != nil {
+ 					serverName = serverInfo.Name
+ 				}
+@@ -930,7 +946,7 @@ func() (*ServerInfo, bool) {
+ 	// Note: if serverInfo is still nil here, we need to get it
+ 	if len(response) == 0 {
+ 		if serverInfo == nil {
+-			serverInfo = proxy.serversInfo.getOne()
++			serverInfo = proxy.getServer()
+ 			if serverInfo != nil {
+ 				serverName = serverInfo.Name
+ 			}
+@@ -941,12 +957,28 @@ func() (*ServerInfo, bool) {
+ 				pluginsState.relayName = serverInfo.Relay.Name
+ 			}
+ 
+-			exchangeResponse, err := handleDNSExchange(proxy, serverInfo, &pluginsState, query, serverProto)
++			var exchangeResponse []byte
++			var err error
++			if proxy.failover != nil {
++				var used *ServerInfo
++				if used, exchangeResponse, err = proxy.failover.exchange(&pluginsState, query); used != nil {
++					serverInfo, serverName = used, used.Name
++				}
++			} else {
++				exchangeResponse, err = handleDNSExchange(proxy, serverInfo, &pluginsState, query, serverProto)
++			}
+ 
+ 			// Update server statistics for WP2 strategy
+ 			success := (err == nil && exchangeResponse != nil && !pluginsState.servedStale)
+ 			proxy.serversInfo.updateServerStats(serverName, success)
+ 
++			if proxy.failover != nil && err != nil && len(query) >= MinDNSPacketSize {
++				// Every server failed: answer SERVFAIL right away instead of letting the client time out.
++				failure := bytes.Clone(query)
++				failure[2], failure[3] = failure[2]|0x80, 0x80|dns.RcodeServerFailure
++				sendResponse(proxy, &pluginsState, failure, clientProto, clientAddr, clientPc)
++				return failure
++			}
+ 			if err != nil || exchangeResponse == nil {
+ 				return response
+ 			}
+@@ -989,6 +1021,13 @@ func() (*ServerInfo, bool) {
+ 	return response
+ }
+ 
++func (proxy *Proxy) getServer() *ServerInfo {
++	if proxy.failover != nil {
++		return proxy.failover.current()
++	}
++	return proxy.serversInfo.getOne()
++}
++
+ func (proxy *Proxy) stopMonitoringUI() {
+ 	proxy.monitoringMu.Lock()
+ 	proxy.monitoringStopped = true
