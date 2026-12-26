@@ -23,7 +23,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const version = "1.0.1"
+const version = "1.0.2"
 
 func itoa(n int) string { return strconv.Itoa(n) }
 
@@ -40,6 +40,7 @@ type ServerState struct {
 
 type ProxyState struct {
 	Healthy bool          `json:"healthy"`
+	Usable  bool          `json:"usable"` // şu anki ağda çalıştığı doğrulanmış sunucu var
 	Ready   bool          `json:"ready"`
 	Active  string        `json:"active"`
 	Fastest string        `json:"fastest"`
@@ -111,8 +112,11 @@ type Daemon struct {
 	events   []record
 	kick     chan struct{}
 	lockNote bool
-	quiet    time.Time // bilerek yeniden başlatma sürüyor: kısa kilidi olay olarak yazma
-	grace    time.Time // sunuculara ulaşılamıyor ama bağlantı oturuyor olabilir: bu ana kadar kilitleme
+	quiet    time.Time     // bilerek yeniden başlatma sürüyor: kısa kilidi olay olarak yazma
+	bad      time.Duration // ağ varken ama hiçbir sunucuya ulaşılamazken açık geçen toplam süre
+	badOn    bool
+	badLast  time.Time
+	noNetAt  time.Time
 	lostAt   time.Time // sunuculara ulaşılamayan dönemin başı
 	lostSaid bool
 	downAt   map[string]time.Time // yanıt vermeyen sunucular; olayı birkaç saniye sonra yazılır
@@ -193,9 +197,8 @@ func (d *Daemon) applyKeepEvents() {
 // bu sırada yerinde durduğu için sorgu sızmaz; hemen kilitlemek yalnızca uygulamaların bağlantılarını koparır
 // ve Android'in ağı "internetsiz" saymasına yol açar. Kesinti sürerse kill-switch devreye girer.
 const (
-	graceLost    = 10 * time.Second // yoklamaların süresiyle birlikte ilk yanıtsız sorgudan sonra 15-25 sn
-	graceNetwork = 20 * time.Second // yeni ağa bağlanınca
-	sayAfter     = 4 * time.Second  // bundan kısa aksaklıklar olaylara yazılmaz
+	graceMax = 15 * time.Second // toplam süre; ağ değişse de baştan başlamaz, yalnızca bir sunucu yanıt verince sıfırlanır
+	sayAfter = 4 * time.Second  // bundan kısa aksaklıklar olaylara yazılmaz
 )
 
 func (d *Daemon) poke() {
@@ -205,20 +208,38 @@ func (d *Daemon) poke() {
 	}
 }
 
+// countBad, ağ varken hiçbir sunucuya ulaşılamayan süreyi toplar (kilit altında çağrılır). Ağ olaylarında
+// sıfırlanmaz: adres sık sık değişse bile kill-switch sonunda devreye girer.
+func (d *Daemon) countBad(now time.Time) {
+	if d.badOn {
+		d.bad += now.Sub(d.badLast)
+	}
+	if d.net != "" {
+		d.noNetAt = time.Time{}
+	} else if d.noNetAt.IsZero() {
+		d.noNetAt = now
+	}
+	if d.state.Usable || !d.noNetAt.IsZero() && now.Sub(d.noNetAt) > graceMax {
+		d.bad = 0
+	}
+	d.badLast, d.badOn = now, d.net != "" && d.pid != 0 && !d.state.Usable
+}
+
 // desired, o anda olması gereken kipi hesaplar. Kuşkulu her durumda sonuç "locked"dır.
 func (d *Daemon) desired(now time.Time) Mode {
+	d.countBad(now)
 	switch {
 	case d.off:
 		return ModeOff
 	case now.Before(d.pauseEnd):
 		return ModePaused
-	case d.pid != 0 && d.state.Healthy:
+	case d.pid != 0 && d.state.Usable:
 		return ModeOpen
 	case d.mode == ModeOpen && d.net != "" && now.Before(d.quiet):
 		// Ayar değişti, proxy yeniden başlıyor: DNS yönlendirmesi yerinde olduğu için sızıntı olmaz,
 		// açık bağlantıları birkaç saniyeliğine koparmaya da gerek yok.
 		return ModeOpen
-	case d.mode == ModeOpen && d.pid != 0 && (d.net == "" || now.Before(d.grace)):
+	case d.mode == ModeOpen && d.pid != 0 && (d.net == "" || d.bad < graceMax):
 		// Ağ hiç yoksa korunacak bir şey de yok; varsa kısa bir süre bağlantının oturması beklenir.
 		return ModeOpen
 	default:
@@ -319,14 +340,11 @@ func (d *Daemon) follow(old, st ProxyState) {
 	}
 	var out []ev
 	d.mu.Lock()
-	if old.Healthy && !st.Healthy && !d.expected {
+	if old.Usable && !st.Usable && !d.expected {
 		d.lostAt, d.lostSaid = now, false
-		if now.After(d.grace) {
-			d.grace = now.Add(graceLost)
-		}
 	}
-	back := st.Healthy && !d.lostAt.IsZero()
-	long := back && now.Sub(d.lostAt) > 3*time.Second
+	back := st.Usable && !d.lostAt.IsZero()
+	long := back && d.mode == ModeOpen && now.Sub(d.lostAt) > 8*time.Second // kilitliyse reconcile() açınca yapar
 	if back {
 		if d.lostSaid && d.mode == ModeOpen {
 			out = append(out, ev{"good", "ev_back", nil})
@@ -347,7 +365,7 @@ func (d *Daemon) follow(old, st ProxyState) {
 			}
 			delete(d.downAt, s.Name)
 			delete(d.downSaid, s.Name)
-		case s.Reason != "" && d.downAt[s.Name].IsZero() && st.Healthy:
+		case s.Reason != "" && d.downAt[s.Name].IsZero() && st.Usable:
 			d.downAt[s.Name] = now
 		}
 	}
@@ -582,13 +600,13 @@ func (d *Daemon) watchNetwork(ctx context.Context) {
 				err = unix.Bind(fd, &unix.SockaddrNetlink{Family: unix.AF_NETLINK, Groups: groups})
 			}
 			for err == nil {
+				select { // ilk turda: dinlemeye başlamadan önce olmuş bir değişimi kaçırma
+				case changed <- struct{}{}:
+				default:
+				}
 				_, _, err = unix.Recvfrom(fd, buf, 0)
 				if errors.Is(err, unix.ENOBUFS) || errors.Is(err, unix.EINTR) {
 					err = nil
-				}
-				select {
-				case changed <- struct{}{}:
-				default:
 				}
 			}
 			unix.Close(fd)
@@ -610,16 +628,13 @@ func (d *Daemon) watchNetwork(ctx context.Context) {
 		d.mu.Lock()
 		was := d.net
 		d.net = id
-		healthy := d.state.Healthy
-		if id != was && id != "" {
-			d.grace = time.Now().Add(graceNetwork)
-		}
+		usable := d.state.Usable
 		d.mu.Unlock()
 		switch {
 		case id == "" && was == "":
 			continue
 		case id == was:
-			if !healthy { // adres aynı ama şebekede bir şey oldu: beklemeden yeniden dene
+			if !usable { // adres aynı ama şebekede bir şey oldu: beklemeden yeniden dene
 				d.signalProxy(syscall.SIGUSR2)
 			}
 			continue

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestEvents(t *testing.T) {
@@ -98,5 +99,55 @@ func TestCatalog(t *testing.T) {
 		if !slices.ContainsFunc(dohNames, func(n string) bool { return e.Host == n || strings.HasSuffix(e.Host, "."+n) }) {
 			t.Errorf("%s ad engelinde yok", e.Host)
 		}
+	}
+}
+
+// Ağ adresi sürekli değişse bile, hiçbir sunucuya ulaşılamıyorsa kill-switch devreye girmeli.
+func TestGrace(t *testing.T) {
+	now := time.Now()
+	run := func(d *Daemon, sec int, each func(i int)) (locked int) {
+		for i := range sec {
+			now = now.Add(time.Second)
+			if each != nil {
+				each(i)
+			}
+			if d.mode = d.desired(now); d.mode == ModeLocked {
+				return i + 1
+			}
+		}
+		return 0
+	}
+	start := func() *Daemon {
+		return &Daemon{cfg: defaultConfig(), mode: ModeOpen, pid: 1, net: "10.0.0.2", state: ProxyState{Usable: true}}
+	}
+	d := start()
+	d.desired(now)
+	d.state.Usable = false
+	if n := run(d, 60, nil); n < 14 || n > 18 {
+		t.Errorf("%d sn sonra kilitlendi", n)
+	}
+	d = start()
+	d.desired(now)
+	d.state.Usable = false
+	if n := run(d, 200, func(i int) { d.net = fmt.Sprintf("10.0.0.%d", i/3) }); n < 14 || n > 18 {
+		t.Errorf("adres sürekli değişirken: %d", n)
+	}
+	d = start() // kısa kesintiler birikmemeli
+	if n := run(d, 300, func(i int) { d.state.Usable = i%12 == 0 }); n != 0 {
+		t.Errorf("kısa kesintide %d. saniyede kilitlendi", n)
+	}
+	d = start() // ağ yokken kilitlenmez, gelince süre baştan başlar
+	d.net, d.state.Usable = "", false
+	if n := run(d, 3600, nil); n != 0 {
+		t.Errorf("ağ yokken kilitlendi: %d", n)
+	}
+	d.net = "10.0.0.9"
+	if n := run(d, 60, nil); n < 14 || n > 18 {
+		t.Errorf("ağ gelince %d", n)
+	}
+	d = start()
+	d.pid, d.state = 0, ProxyState{}
+	if d.desired(now) != ModeLocked {
+		t.Error("proxy ölünce hemen kilitlenmeli")
 	}
 }

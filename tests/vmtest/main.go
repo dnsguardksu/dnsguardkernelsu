@@ -130,7 +130,9 @@ func wait(what string, max time.Duration, f func() bool) time.Duration {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	fmt.Println("   zaman aşımı:", what)
+	if what != "" {
+		fmt.Println("   zaman aşımı:", what)
+	}
 	return -1
 }
 func ms(d time.Duration) string { return fmt.Sprintf("%d ms", d.Milliseconds()) }

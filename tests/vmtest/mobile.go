@@ -288,12 +288,31 @@ func mobile() {
 	link(lte, 100, 0)
 	t = time.Now()
 	d = wait("kilit", 60*time.Second, isMode("locked"))
-	check(d >= 0 && d < 40*time.Second, "Kesinti sürünce kill-switch devreye girdi", ms(d))
+	check(d >= 0 && d < 35*time.Second, "Kesinti sürünce kill-switch devreye girdi", ms(d))
 	time.Sleep(time.Until(t.Add(100 * time.Second)))
 	link(lte, 0, 0)
 	d = usable(60 * time.Second)
 	stop()
 	check(d >= 0 && d < 7*time.Second, "Kapsama dönünce internet", ms(d))
+	time.Sleep(6 * time.Second)
+
+	fmt.Println("\n== M8. Sunucular erişilemezken IP sürekli değişiyor")
+	for _, n := range []string{"cloudflare", "quad9", "adguard"} {
+		set(n, "drop")
+	}
+	t, d = time.Now(), -1
+	for i := 0; i < 9 && d < 0; i++ {
+		mobileIP(50 + i)
+		if w := wait("", 7*time.Second, isMode("locked")); w >= 0 {
+			d = time.Since(t)
+		}
+	}
+	check(d >= 0, "Kill-switch yine de devreye girdi", ms(d))
+	for _, n := range []string{"cloudflare", "quad9", "adguard"} {
+		set(n, "ok")
+	}
+	d = usable(40 * time.Second)
+	check(d >= 0, "Sunucular dönünce internet açıldı", ms(d))
 	check(len(leaks(packets(start, time.Now()))) == 0, "Bütün bu geçişlerde sızıntı yok")
 	b, _ := os.ReadFile("/tmp/cmd.log")
 	check(strings.Contains(string(b), "connectivity reevaluate"), "Android'den ağı yeniden denetlemesi istendi", strings.Count(string(b), "reevaluate"))

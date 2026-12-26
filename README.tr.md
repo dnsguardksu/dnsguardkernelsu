@@ -103,7 +103,7 @@ Root terminalde `dnsguard` yazınca bütün komutlar listelenir.
 
 ## Kaynaktan derleme
 `bash build.sh`, dnscrypt-proxy 2.1.22'yi indirir, yamayı uygular ve `DNSGuard.zip` dosyasını üretir. Git, Go 1.27
-ve zip yeterlidir. Aynı Go sürümüyle (v1.0.1 için 1.27.5) çıkan dosya, yayımlanan zip ile birebir aynıdır.
+ve zip yeterlidir. Aynı Go sürümüyle (v1.0.2 için 1.27.5) çıkan dosya, yayımlanan zip ile birebir aynıdır.
 
 | Klasör | İçindekiler |
 |---|---|

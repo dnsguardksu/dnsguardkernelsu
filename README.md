@@ -103,7 +103,7 @@ Type `dnsguard` in a root terminal to list all commands.
 
 ## Building from source
 `bash build.sh` downloads dnscrypt-proxy 2.1.22, applies the patch and produces `DNSGuard.zip`. Git, Go 1.27 and
-zip are enough. With the same Go version (1.27.5 for v1.0.1) the result is byte-for-byte identical to the release.
+zip are enough. With the same Go version (1.27.5 for v1.0.2) the result is byte-for-byte identical to the release.
 
 | Folder | Contents |
 |---|---|
