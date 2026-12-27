@@ -32,7 +32,7 @@ b=q('shortlived.example.net'); ok(b[2]!=a[2],f'yenilenen yanıt önbelleğe gird
 # yavaş sunucu: yedeğe de sor
 setm('cloudflare','slow:3000'); L=[q(f'h{i}.example.org') for i in range(12)]
 ok(all(r[1]==0 for r in L) and max(r[0] for r in L)<750,f'yanıt 3 sn gecikince yedek yanıtladı (en yavaş {max(r[0] for r in L):.0f} ms) {dict(used("h[0-9]+.example.org"))}')
-setm('cloudflare','ok'); time.sleep(6)
+setm('cloudflare','ok'); time.sleep(8) # adları 3 sn'de yanıtlayan sunucu 5 sn dinlendirilir, sonra ona dönülür
 L=[q(f'n{i}.example.org') for i in range(40)]; u=used('n[0-9]+.example.org')
 ok(u['cloudflare']>=36 and sum(u.values())<=42,f'normalde yedeğe sorulmuyor {dict(u)}')
 # REFUSED
