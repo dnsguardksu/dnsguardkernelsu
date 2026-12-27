@@ -1,9 +1,8 @@
-package main
+package guard
 
 import (
 	"context"
 	"encoding/json"
-	"os/exec"
 	"path/filepath"
 	"syscall"
 	"time"
@@ -16,7 +15,7 @@ type SpeedView struct {
 	Status string  `json:"status,omitempty"`
 }
 
-// speedTest, seçili olmayanlar dahil bütün sunucuları bir kez ölçer. Ölçümü ayrı bir dnscrypt-proxy süreci
+// speedTest, seçili olmayanlar dahil bütün sunucuları bir kez ölçer. Ölçümü ayrı bir DNS servisi süreci
 // yapar: aynı bağlantı kodu, aynı DNSSEC denetimi, ama çalışan proxy'ye dokunmadan.
 func (d *Daemon) speedTest() ([]SpeedView, error) {
 	d.mu.Lock()
@@ -35,7 +34,7 @@ func (d *Daemon) speedTest() ([]SpeedView, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, d.p.proxy(), "-config", conf, "-check")
+	cmd := d.p.proxy(ctx, "-config", conf, "-check")
 	cmd.Dir = filepath.Dir(conf)
 	cmd.Env = append(d.proxyEnv(), "DNSGUARD_SPEEDTEST=1")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}

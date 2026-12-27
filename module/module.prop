@@ -1,6 +1,6 @@
 id=dnsguard
 name=DNSGuard
-version=v1.0.2
-versionCode=122
+version=v1.0.3
+versionCode=123
 author=serhat (motor: dnscrypt-proxy, Frank Denis)
 description=Telefondaki bütün DNS sorgularını şifreler (DoH) ve sızıntıyı önler. Sunucu koparsa hemen yedeğe geçer, hiçbirine ulaşılamazsa interneti kapatır. Ayarlar için modülün panelini aç.

@@ -33,9 +33,8 @@ for d in /data/adb/modules/*; do
   fi
 done
 
-"$MODPATH/bin/dnscrypt-proxy" -version >/dev/null 2>&1 || abort "! dnscrypt-proxy bu cihazda çalışmıyor / does not run on this device"
 CONF="$("$MODPATH/bin/dnsguard" check 2>/dev/null)" || abort "! Ayarlar hazırlanamadı / could not prepare the settings"
-"$MODPATH/bin/dnscrypt-proxy" -config "$CONF" -check >/dev/null 2>&1 || abort "! dnscrypt-proxy ayarları kabul etmedi / rejected the settings"
+"$MODPATH/bin/dnsguard" proxy -config "$CONF" -check >/dev/null 2>&1 || abort "! dnscrypt-proxy ayarları kabul etmedi / rejected the settings"
 
 ui_print " "
 say "  Kurulum tamam, şimdi telefonu yeniden başlat." "  All set. Now restart your phone."

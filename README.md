@@ -102,13 +102,14 @@ Then run `dnsguard reload`, and the server appears in the panel.
 Type `dnsguard` in a root terminal to list all commands.
 
 ## Building from source
-`bash build.sh` downloads dnscrypt-proxy 2.1.22, applies the patch and produces `DNSGuard.zip`. Git, Go 1.27 and
-zip are enough. With the same Go version (1.27.5 for v1.0.2) the result is byte-for-byte identical to the release.
+`bash build.sh` downloads dnscrypt-proxy 2.1.22, applies the changes and produces `DNSGuard.zip`. Git, Go 1.27 and
+zip are enough. With the same Go version (1.27.5 for v1.0.3) the result is byte-for-byte identical to the release.
 
 | Folder | Contents |
 |---|---|
 | `daemon/` | The service that manages the firewall, kill switch and panel (Go) |
 | `patches/` | Changes to dnscrypt-proxy: failover, rebinding protection, speed test |
+| `slim/` | Small stand-ins for parts of dnscrypt-proxy that DNSGuard does not use, such as HTTP/3 |
 | `module/` | KernelSU scripts and the panel |
 | `tests/` | Mock DNS servers and the virtual machine test |
 

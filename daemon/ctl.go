@@ -1,4 +1,4 @@
-package main
+package guard
 
 import (
 	"bufio"
@@ -182,7 +182,8 @@ func printStatus(raw json.RawMessage) {
 	}
 }
 
-func main() {
+// Main, "dnsguard" komutunun giriş noktası.
+func Main() {
 	exe, _ := os.Executable()
 	if r, err := filepath.EvalSymlinks(exe); err == nil {
 		exe = r

@@ -1,4 +1,4 @@
-package main
+package guard
 
 import (
 	"bufio"
@@ -23,7 +23,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const version = "1.0.2"
+const version = "1.0.3"
 
 func itoa(n int) string { return strconv.Itoa(n) }
 
@@ -99,14 +99,17 @@ type Daemon struct {
 	since    time.Time
 	state    ProxyState
 	off      bool
-	pauseEnd time.Time
-	pauseBad bool // duraklatma sırasında DoH erişilemez görüldü (giriş sayfası var)
+	pauseEnd time.Duration // uptime() cinsinden
+	pauseBad bool          // duraklatma sırasında DoH erişilemez görüldü (giriş sayfası var)
 	pid      int
 	restarts int
 	rebind   uint64
 	net      string
 	fwOK     bool
 	fwErr    string
+	fwRetry  time.Time // kurallar yüklenemediyse yeniden deneme zamanı
+	fwWait   time.Duration
+	said     Mode // olaylara yazılmış son kip
 	repairs  int
 	v6       bool
 	events   []record
@@ -124,6 +127,9 @@ type Daemon struct {
 	inUse    string    // olaylara yazılmış son etkin sunucu
 	inUseAt  time.Time // etkin sunucunun son değiştiği an
 	expected bool      // proxy'yi bilerek yeniden başlatıyoruz
+	gen      int       // proxy'nin yeniden okuması gereken her ayar değişiminde artar
+	turnedOn chan struct{}
+	pdnsSaid bool // Özel DNS'in kapatılamadığı olaylara yazıldı
 	logf     *os.File
 	router   string // LocalNames açıkken: bağlı olunan Wi-Fi'nin modemi
 	localOn  bool
@@ -225,13 +231,23 @@ func (d *Daemon) countBad(now time.Time) {
 	d.badLast, d.badOn = now, d.net != "" && d.pid != 0 && !d.state.Usable
 }
 
+// uptime, telefon uyurken de ilerleyen saat. Go'nun kendi saati uykuda durur; 5 dakikalık duraklatma,
+// telefon cepteyken saatlerce sürebilirdi.
+var uptime = func() time.Duration {
+	var ts unix.Timespec
+	unix.ClockGettime(unix.CLOCK_BOOTTIME, &ts)
+	return time.Duration(ts.Nano())
+}
+
+func (d *Daemon) paused() bool { return uptime() < d.pauseEnd }
+
 // desired, o anda olması gereken kipi hesaplar. Kuşkulu her durumda sonuç "locked"dır.
 func (d *Daemon) desired(now time.Time) Mode {
 	d.countBad(now)
 	switch {
 	case d.off:
 		return ModeOff
-	case now.Before(d.pauseEnd):
+	case d.paused():
 		return ModePaused
 	case d.pid != 0 && d.state.Usable:
 		return ModeOpen
@@ -263,9 +279,16 @@ func (d *Daemon) reconcile(force bool) {
 	}
 	err := d.fw.Apply(cfg, want)
 	d.mu.Lock()
+	failed := d.fwWait > 0
 	d.fwOK, d.fwErr = err == nil, ""
 	if err != nil {
+		// Kilit başka bir süreçte olabilir. Kurallar yerine oturana kadar tick() giderek seyrelen aralıklarla
+		// yeniden dener; yoksa bir sonraki kip değişimine kadar eski kurallar kalırdı.
 		d.fwErr = err.Error()
+		d.fwWait = min(max(2*d.fwWait, 2*time.Second), time.Minute)
+		d.fwRetry = time.Now().Add(d.fwWait)
+	} else {
+		d.fwWait = 0
 	}
 	if want != was {
 		d.mode, d.since = want, time.Now()
@@ -274,12 +297,21 @@ func (d *Daemon) reconcile(force bool) {
 	if want == ModeOpen && active != "" {
 		d.inUse = active
 	}
-	quiet := time.Now().Before(d.quiet)
+	quiet, said := time.Now().Before(d.quiet), d.said
+	if err == nil {
+		d.said = want
+	}
 	d.mu.Unlock()
 	if err != nil {
-		d.event("bad", "ev_fw_error", err)
+		if !failed {
+			d.event("bad", "ev_fw_error", err)
+		}
+		return // kip olayı, kurallar gerçekten yerine gelince yazılır
 	}
-	if want == was {
+	if failed {
+		d.event("good", "ev_fw_back")
+	}
+	if want == said {
 		return
 	}
 	switch want {
@@ -289,7 +321,7 @@ func (d *Daemon) reconcile(force bool) {
 		go revalidate()
 	case ModeLocked:
 		switch {
-		case quiet || was == "": // bilerek yeniden başlatma ya da servis açılışı
+		case quiet || said == "": // bilerek yeniden başlatma ya da servis açılışı
 		case net == "":
 			d.event("warn", "ev_lock_nonet")
 		case cfg.KillSwitch == "dns":
@@ -313,13 +345,13 @@ func (d *Daemon) onState(st ProxyState) {
 	if st.Healthy && !d.expected {
 		d.quiet = time.Time{}
 	}
-	paused := time.Now().Before(d.pauseEnd)
+	paused := d.paused()
 	resumed := false
 	if paused {
 		if st.Ready && !st.Healthy {
 			d.pauseBad = true
 		} else if st.Healthy && d.pauseBad {
-			d.pauseEnd, resumed = time.Time{}, true
+			d.pauseEnd, resumed = 0, true
 		}
 	}
 	d.mu.Unlock()
@@ -444,18 +476,18 @@ func (d *Daemon) superviseProxy(ctx context.Context) {
 	delay := 300 * time.Millisecond
 	for ctx.Err() == nil {
 		d.mu.Lock()
-		off, cfg := d.off, d.cfg
+		off, cfg, gen := d.off, d.cfg, d.gen
 		d.mu.Unlock()
 		if off {
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(300 * time.Millisecond):
+			case <-d.turnedOn:
 			}
 			continue
 		}
 		started := time.Now()
-		err := d.runProxy(cfg)
+		err := d.runProxy(cfg, gen)
 		d.mu.Lock()
 		d.rebind += d.state.Rebind // proxy yeniden başlayınca sayaç sıfırlanmasın
 		d.pid, d.state = 0, ProxyState{Servers: d.state.Servers}
@@ -500,7 +532,7 @@ func (d *Daemon) proxyEnv() []string {
 	return []string{"PATH=/system/bin", "HOME=" + d.p.data, "SSL_CERT_DIR=" + caDirs(), "SSL_CERT_FILE=/dev/null", "GOMEMLIMIT=96MiB", "GOGC=60"}
 }
 
-func (d *Daemon) runProxy(cfg Config) error {
+func (d *Daemon) runProxy(cfg Config, gen int) error {
 	conf, err := writeProxyConfig(d.p, cfg)
 	if err != nil {
 		return err
@@ -510,7 +542,7 @@ func (d *Daemon) runProxy(cfg Config) error {
 		return err
 	}
 	defer r.Close()
-	cmd := exec.Command(d.p.proxy(), "-config", conf)
+	cmd := d.p.proxy(context.Background(), "-config", conf)
 	cmd.Dir = filepath.Dir(conf)
 	cmd.Env = append(d.proxyEnv(), "DNSGUARD_STATE_FD=3")
 	cmd.ExtraFiles = []*os.File{w}
@@ -530,7 +562,12 @@ func (d *Daemon) runProxy(cfg Config) error {
 	os.WriteFile(fmt.Sprintf("/proc/%d/oom_score_adj", cmd.Process.Pid), []byte("-900"), 0)
 	d.mu.Lock()
 	d.pid = cmd.Process.Pid
+	late := d.off || d.gen != gen // ayar tam bu arada değişti: eski ayarla çalışmasın
+	d.expected = late
 	d.mu.Unlock()
+	if late {
+		cmd.Process.Signal(syscall.SIGTERM)
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -708,16 +745,24 @@ func (d *Daemon) enforcePrivateDNS() {
 	if _, err := os.Stat(bak); err != nil {
 		os.WriteFile(bak, []byte(cur+"\n"), 0o600)
 	}
-	if _, err := run("", "/system/bin/settings", "put", "global", "private_dns_mode", "off"); err == nil {
+	_, err = run("", "/system/bin/settings", "put", "global", "private_dns_mode", "off")
+	d.mu.Lock()
+	said := d.pdnsSaid
+	d.pdnsSaid = err != nil
+	d.mu.Unlock()
+	if err == nil {
 		d.event("info", "ev_private_dns", cur)
+	} else if !said {
+		d.event("bad", "ev_private_fail", err)
 	}
 }
 
 func (d *Daemon) tick(n int) {
 	d.mu.Lock()
-	mode, pid, off := d.mode, d.pid, d.off
+	mode, pid, off, fwOK := d.mode, d.pid, d.off, d.fwOK
+	retry := !fwOK && !time.Now().Before(d.fwRetry)
 	lockedFor := time.Since(d.since)
-	note := mode == ModeLocked && d.net != "" && !d.lockNote && d.cfg.Notify && lockedFor > 12*time.Second
+	note := mode == ModeLocked && fwOK && d.net != "" && !d.lockNote && d.cfg.Notify && lockedFor > 12*time.Second
 	if note {
 		d.lockNote = true
 	}
@@ -730,12 +775,15 @@ func (d *Daemon) tick(n int) {
 		}
 		go notify(msg("n_lock_title").String(), text.String())
 	}
+	if retry {
+		d.reconcile(true)
+	}
 	if off {
 		return
 	}
 	d.sayDown()
 	full := n%30 == 0 // dakikada bir tam denetim; arada yalnızca tablo boyutu değiştiyse
-	if (full || d.fw.Suspicious()) && !d.fw.Intact(mode) {
+	if fwOK && (full || d.fw.Suspicious()) && !d.fw.Intact(mode) {
 		d.mu.Lock()
 		d.repairs++
 		d.mu.Unlock()
@@ -791,7 +839,7 @@ func (d *Daemon) status() Status {
 	for _, s := range d.state.Servers {
 		st.Servers = append(st.Servers, ServerView{s, label(s.Name), reasonOf(s.Reason).String()})
 	}
-	if left := time.Until(d.pauseEnd); left > 0 {
+	if left := d.pauseEnd - uptime(); left > 0 {
 		st.PauseLeft = int(left.Seconds()) + 1
 	}
 	return st
@@ -810,7 +858,7 @@ func (d *Daemon) pause(minutes int) error {
 		d.mu.Unlock()
 		return msg("e_is_off")
 	}
-	d.pauseEnd = time.Now().Add(time.Duration(minutes) * time.Minute)
+	d.pauseEnd = uptime() + time.Duration(minutes)*time.Minute
 	d.pauseBad = d.state.Ready && !d.state.Healthy
 	d.mu.Unlock()
 	d.reconcile(false)
@@ -819,8 +867,8 @@ func (d *Daemon) pause(minutes int) error {
 
 func (d *Daemon) resume() {
 	d.mu.Lock()
-	was := time.Now().Before(d.pauseEnd)
-	d.pauseEnd = time.Time{}
+	was := d.paused()
+	d.pauseEnd = 0
 	d.mu.Unlock()
 	if was {
 		d.event("info", "ev_resumed")
@@ -830,10 +878,15 @@ func (d *Daemon) resume() {
 
 func (d *Daemon) setOff(off bool) {
 	d.mu.Lock()
-	d.off, d.pauseEnd = off, time.Time{}
+	d.off, d.pauseEnd = off, 0
 	d.mu.Unlock()
 	if off {
 		d.signalProxy(syscall.SIGTERM)
+	} else {
+		select {
+		case d.turnedOn <- struct{}{}:
+		default:
+		}
 	}
 	d.reconcile(false)
 }
@@ -960,7 +1013,8 @@ func (d *Daemon) reload() error {
 
 func (d *Daemon) restartProxy() {
 	d.mu.Lock()
-	d.expected = true
+	d.gen++
+	d.expected = d.pid != 0 // süreç yoksa beklenen bir kapanış da yok; yenisi zaten yeni ayarla başlar
 	d.quiet = time.Now().Add(8 * time.Second)
 	d.mu.Unlock()
 	d.signalProxy(syscall.SIGTERM)
@@ -972,6 +1026,21 @@ func setTimezone() { // Go, Android'in saat dilimini kendisi okumaz
 			time.Local = loc
 		}
 	}
+}
+
+// lastCrash, servis az önce beklenmedik şekilde kapandıysa nedenini döndürür. Çıkış kodunu ve hata metnini
+// watchdog.sh saklar.
+func lastCrash(code, path string) string {
+	if code == "" || code == "0" {
+		return ""
+	}
+	b, _ := os.ReadFile(path)
+	for l := range strings.Lines(string(b)) {
+		if l = strings.TrimSpace(l); l != "" && !strings.Contains(l, "linker") {
+			return code + ", " + l
+		}
+	}
+	return code
 }
 
 func runDaemon(p Paths) error {
@@ -989,13 +1058,16 @@ func runDaemon(p Paths) error {
 		return errAlreadyRunning
 	}
 	os.WriteFile("/proc/self/oom_score_adj", []byte("-1000"), 0)
-	d := &Daemon{p: p, fw: newFirewall(), kick: make(chan struct{}, 1), since: time.Now(), net: networkID(), downAt: map[string]time.Time{}, downSaid: map[string]bool{}}
+	d := &Daemon{p: p, fw: newFirewall(), kick: make(chan struct{}, 1), turnedOn: make(chan struct{}, 1), since: time.Now(), net: networkID(), downAt: map[string]time.Time{}, downSaid: map[string]bool{}}
 	cfg, cerr := loadConfig(p)
 	d.cfg = cfg
 	d.applyKeepEvents()
 	applyLanguage(cfg.Language)
 	updateDescription(p)
 	d.event("info", "ev_started", version)
+	if why := lastCrash(os.Getenv("DNSGUARD_LAST_EXIT"), filepath.Join(p.data, "log", "service.err.old")); why != "" {
+		d.event("bad", "ev_crashed", why)
+	}
 	if cerr != nil {
 		d.event("bad", "ev_config", cerr)
 	}

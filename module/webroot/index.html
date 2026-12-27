@@ -137,8 +137,8 @@ ul{list-style:none;padding:0}
       <div class="sw"><input type="checkbox" id="loc"><span></span></div></div>
   </section>
   <section><h2 data-i="rebTitle"></h2><p class="note" data-i="rebNote"></p><p class="note" id="reb"></p>
-    <textarea id="allow" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
-    <button id="saveAllow" data-i="save"></button></section>
+    <textarea id="allow" disabled spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
+    <button id="saveAllow" disabled data-i="save"></button></section>
   <section><button id="off" class="danger" data-i="off"></button><p class="note" data-i="offNote"></p></section>
 </div>
 
@@ -167,7 +167,7 @@ tr:{tabStatus:'Durum',tabServers:'Sunucular',tabSettings:'Ayarlar',tabLang:'Dil'
  off:['Koruma kapalı','DNS sorguların şifresiz gidiyor.'],
  dead:'DNSGuard çalışmıyor',
  hintClock:'Telefonun tarihi ya da saati yanlış görünüyor. Düzeltmeden güvenli bağlantı kurulamaz.',
- hintFw:'Güvenlik duvarı kuralları yüklenemedi. Ayrıntılar aşağıda, son olaylarda.',
+ fwBad:['Kurallar yüklenemedi','Koruma şu an tam çalışmıyor olabilir. Kendiliğinden yeniden deneniyor, ayrıntı aşağıda, son olaylarda.'],
  hintPortal:'Otel ya da kafe Wi-Fi\'ındaysan korumayı duraklat, ağa giriş yap; gerisi kendiliğinden olur.',
  inUse:'Seçtiğin sunucular',using:'Kullanılıyor, {0} sorgu',standby:'Yedekte bekliyor',down:'ulaşılamıyor',offList:'Koruma kapalıyken sunuculara bağlanılmaz.',
  pause:'Wi-Fi girişi için duraklat ({0} dk)',resume:'Korumayı şimdi aç',turnOn:'Korumayı aç',
@@ -204,7 +204,7 @@ en:{tabStatus:'Status',tabServers:'Servers',tabSettings:'Settings',tabLang:'Lang
  off:['Protection is off','Your DNS queries are not encrypted.'],
  dead:'DNSGuard is not running',
  hintClock:'The phone\'s date or time looks wrong. A secure connection is not possible until you fix it.',
- hintFw:'The firewall rules could not be loaded. See recent events below.',
+ fwBad:['Rules could not be loaded','Protection may not be fully working right now. It keeps trying by itself. See recent events below for details.'],
  hintPortal:'On hotel or café Wi-Fi, pause protection and sign in to the network. The rest happens by itself.',
  inUse:'Your servers',using:'In use, {0} queries',standby:'Standing by',down:'unreachable',offList:'No servers are contacted while protection is off.',
  pause:'Pause for Wi-Fi sign-in ({0} min)',resume:'Turn protection on now',turnOn:'Turn protection on',
@@ -264,10 +264,10 @@ function render(s){
   last=s;$('ver').textContent='v'+s.version;
   const act=s.servers.find(x=>x.name===s.active),dns=s.config.kill_switch==='dns',fresh=Date.now()/1000-s.since<8;
   const waiting=s.mode==='locked'&&s.network&&(fresh||s.servers.every(x=>!x.reason&&!x.up))||s.mode==='open'&&!s.active;
-  document.body.dataset.mode=waiting||!s.network&&s.mode==='open'?'':s.mode;
-  const T=!s.network&&(s.mode==='open'||s.mode==='locked')?t('nonet'):s.mode==='open'&&!waiting?t('open',act?act.label:s.active):s.mode==='paused'?t('paused',clock(s.pause_left)):s.mode==='off'?t('off'):waiting?t('switching'):t(dns?'lockedDns':'locked');
+  document.body.dataset.mode=!s.firewall_ok?'locked':waiting||!s.network&&s.mode==='open'?'':s.mode;
+  const T=!s.firewall_ok?t('fwBad'):!s.network&&(s.mode==='open'||s.mode==='locked')?t('nonet'):s.mode==='open'&&!waiting?t('open',act?act.label:s.active):s.mode==='paused'?t('paused',clock(s.pause_left)):s.mode==='off'?t('off'):waiting?t('switching'):t(dns?'lockedDns':'locked');
   $('title').textContent=T[0];$('sub').textContent=T[1];
-  const hint=s.clock_hint?t('hintClock'):!s.firewall_ok&&s.mode!=='off'?t('hintFw'):s.mode==='locked'&&s.network&&!waiting?t('hintPortal'):'';
+  const hint=s.clock_hint?t('hintClock'):s.mode==='locked'&&s.network&&!waiting?t('hintPortal'):'';
   $('hint').hidden=!hint;$('hint').textContent=hint;
 
   const max=Math.max(60,...s.servers.filter(x=>x.up).map(x=>x.rtt_ms));
@@ -354,7 +354,9 @@ $('saveAllow').onclick=e=>act(e.target,async()=>{const u=new TextEncoder().encod
   await dg('allow-set',btoa(String.fromCharCode(...u)))},'saved');
 $('off').onclick=e=>{const b=e.target;if(!armed){b.textContent=t('offSure');armed=setTimeout(()=>{armed=null;b.textContent=t('offBtn')},4000);return}
   clearTimeout(armed);armed=null;b.textContent=t('offBtn');act(b,()=>dg('off'),'offDone')};
-setLang(lang);dg('allow-get').then(x=>{$('allow').value=x}).catch(()=>{});
+// Liste okunamadan kaydedilirse eskisi silinirdi: okunana kadar düğme kapalı kalır.
+const loadAllow=()=>dg('allow-get').then(x=>{$('allow').value=x;$('allow').disabled=$('saveAllow').disabled=false}).catch(()=>setTimeout(loadAllow,3000));
+setLang(lang);loadAllow();
 refresh();setInterval(refresh,2000);document.addEventListener('visibilitychange',refresh);
 </script>
 </body>

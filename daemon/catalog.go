@@ -1,4 +1,4 @@
-package main
+package guard
 
 // Panelden seçilebilen sunucular. Listeye giriş koşulu: adresleri sağlayıcının kendi kaydından alınmış,
 // POST ile DoH çalışıyor ve DNSSEC doğruluyor (bozuk imza SERVFAIL, geçerli imza AD=1). 26.12.2026'da sınandı.

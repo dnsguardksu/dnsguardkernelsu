@@ -408,11 +408,46 @@ func defaultNet(table string) {
 	}
 }
 
+// burstApp, sayfa açan bir tarayıcı gibi davranır: onlarca adı aynı anda, her birini ayrı soketten sorar.
+// Yanıtsız kalanların sayısını yazar.
+func burstApp() {
+	syscall.Setgid(10123)
+	syscall.Setuid(10123)
+	const n, rounds = 60, 6
+	lost := 0
+	for r := range rounds {
+		cs := make([]net.Conn, n)
+		for i := range cs {
+			cs[i], _ = net.Dial("udp", "8.8.8.8:53")
+		}
+		time.Sleep(200 * time.Millisecond) // proxy uyusun
+		end := time.Now().Add(5 * time.Second)
+		for i, c := range cs {
+			q := binary.BigEndian.AppendUint16(nil, uint16(r*n+i))
+			q = append(q, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0)
+			for _, l := range []string{fmt.Sprint("burst", i), "example", "com"} {
+				q = append(append(q, byte(len(l))), l...)
+			}
+			c.Write(append(q, 0, 0, 1, 0, 1))
+		}
+		for _, c := range cs {
+			c.SetReadDeadline(end)
+			if _, err := c.Read(make([]byte, 2048)); err != nil {
+				lost++
+			}
+			c.Close()
+		}
+	}
+	fmt.Print(lost)
+}
+
 func isMode(m string) func() bool { return func() bool { return status().Mode == m } }
 
 func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
+		case "burst":
+			burstApp()
 		case "sniff":
 			sniff(os.Args[2])
 		case "leakserver":

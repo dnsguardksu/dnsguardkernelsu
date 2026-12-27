@@ -1,4 +1,4 @@
-package main
+package guard
 
 import (
 	"context"
@@ -164,6 +164,10 @@ func probeAs(a []string) {
 			fmt.Println("NONET")
 			return
 		}
+		if t, ok := err.(net.Error); ok && t.Timeout() { // bizim kurallarımız hemen reddeder, bekletmez
+			fmt.Println("NOREPLY")
+			return
+		}
 		fmt.Println("BLOCKED", err)
 		return
 	}
@@ -198,13 +202,13 @@ func (d *Daemon) selfTest() []TestResult {
 		rs = append(rs, TestResult{name.String(), result, detail.String()})
 	}
 	d.mu.Lock()
-	mode, cfg, st, v6 := d.mode, d.cfg, d.state, d.v6
+	mode, cfg, st, v6, fwOK := d.mode, d.cfg, d.state, d.v6, d.fwOK
 	d.mu.Unlock()
 	if mode == ModePaused || mode == ModeOff {
 		add(msg("t_off"), "fail", msg("t_off_d"))
 		return rs
 	}
-	if d.fw.Intact(mode) {
+	if fwOK && d.fw.Intact(mode) {
 		add(msg("t_fw"), "ok", msg("t_fw_ok"))
 	} else {
 		add(msg("t_fw"), "fail", msg("t_fw_bad"))
@@ -236,6 +240,8 @@ func (d *Daemon) selfTest() []TestResult {
 			add(name, "ok", msg("t_blocked"))
 		case out == "NONET":
 			add(name, "skip", msg("t_nonet"))
+		case out == "NOREPLY":
+			add(name, "skip", msg("t_noreply"))
 		case out == "CONNECTED":
 			add(name, "fail", msg("t_open"))
 		default:

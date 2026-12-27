@@ -253,6 +253,13 @@ func scenarios() {
 	check(ps == "" || strings.Contains(ps, "Z") || strings.Contains(ps, "No such"), "Sahipsiz proxy kalmadı", ps)
 	d = wait("open", 20*time.Second, isMode("open"))
 	check(d >= 0, "Denetleyici kendiliğinden toparlandı", ms(d))
+	var why string
+	for _, e := range status().Events {
+		if e.Level == "bad" && strings.Contains(e.Text, "137") {
+			why = e.Text
+		}
+	}
+	check(why != "", "Beklenmedik kapanma olaylara yazıldı", why)
 
 	fmt.Println("\n== 10. Kurallar dışarıdan silinirse")
 	sh("iptables -t nat -F OUTPUT; iptables -F OUTPUT; ip6tables -F OUTPUT; ip6tables -t mangle -F; ip -6 rule del pref 5000")
@@ -365,7 +372,14 @@ func scenarios() {
 	}
 	check(worst < 1200*time.Millisecond, "Sunucu 3 sn gecikince yedek yanıtladı, en yavaş", ms(worst))
 	set("cloudflare", "ok")
-	wait("dönüş", 40*time.Second, func() bool { return status().Active == "cloudflare" })
+	d = wait("dönüş", 40*time.Second, func() bool {
+		dig(fmt.Sprint("back", time.Now().UnixNano(), ".example.org"), 1)
+		return status().Active == "cloudflare"
+	})
+	check(d >= 0, "Yavaşlığı geçince en hızlı sunucuya dönüldü", ms(d))
+
+	o = sh("/init burst")
+	check(o == "0", "Aynı anda gelen 60 sorgunun hepsi yanıtlandı (6 tur), kaybolan:", o)
 
 	fmt.Println("\n== 14. Kendi kendini sınama komutu")
 	st := sh(BIN + " test")
@@ -374,12 +388,30 @@ func scenarios() {
 
 	fmt.Println("\n== 14b. Kapat/aç, ayarlar, kurulum betiği")
 	sh(BIN + " off")
-	_, ips, _, _ = dig("off.example.com", 1)
-	check(status().Mode == "off" && len(ips) == 1 && ips[0] == "6.6.6.6", "Kullanıcı kapatınca ağ normal", ips)
+	// 8.8.8.8 değil: oraya az önce yüzlerce sorgu gitti; kaynak portu denk gelirse çekirdek yenisini de proxy'ye yollar
+	_, ips, _, err = digAt("udp4", "192.168.1.1:53", "off.example.com", 1, 6*time.Second)
+	check(status().Mode == "off" && status().FW && len(ips) == 1 && ips[0] == "6.6.6.6", "Kullanıcı kapatınca ağ normal", ips, err, status().Mode, status().FW)
 	poff := time.Now()
 	sh(BIN + " on")
 	d = wait("on", 20*time.Second, isMode("open"))
 	check(d >= 0 && app(10123, "dns", "udp4", "8.8.8.8:53") == "INTERCEPTED", "Yeniden açılınca koruma döndü", ms(d))
+	sh(BIN + " pause 5")
+	tools := func(broken bool) { // başka bir süreç iptables kilidini bırakmıyormuş gibi
+		for _, v := range []string{"/system/bin/iptables-restore", "/system/bin/ip6tables-restore"} {
+			if broken {
+				os.Rename(v, v+".real")
+				os.WriteFile(v, []byte("#!/system/bin/sh\necho xtables lock >&2\nexit 4\n"), 0o755)
+			} else {
+				os.Rename(v+".real", v)
+			}
+		}
+	}
+	tools(true)
+	sh(BIN + " resume")
+	check(!status().FW, "Kurallar yüklenemeyince panel bunu gösteriyor")
+	tools(false)
+	d = wait("yeniden deneme", 15*time.Second, func() bool { return status().FW })
+	check(d >= 0 && app(10123, "dns", "udp4", "8.8.8.8:53") == "INTERCEPTED" && app(10123, "dns", "udp6", "[2001:4860:4860::8888]:53") == "INTERCEPTED", "Kendiliğinden yeniden denendi, koruma yerine geldi", ms(d))
 	pend = time.Now()
 	_ = poff
 	check(strings.Contains(sh(BIN+" set kill_switch hepsi --json"), "error"), "Geçersiz ayar reddediliyor")

@@ -1,6 +1,7 @@
-package main
+package guard
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -152,7 +154,12 @@ func (p Paths) config() string { return filepath.Join(p.data, "config.json") }
 func (p Paths) socket() string { return filepath.Join(p.data, "run", "ctl.sock") }
 func (p Paths) allow() string  { return filepath.Join(p.data, "allowed-names.txt") }
 func (p Paths) log() string    { return filepath.Join(p.data, "log", "dnsguard.log") }
-func (p Paths) proxy() string  { return filepath.Join(p.mod, "bin", "dnscrypt-proxy") }
+
+// proxy, DNS servisini başlatacak komutu hazırlar. dnscrypt-proxy ayrı bir dosya değildir: aynı program "proxy"
+// sözcüğüyle çağrılınca onun yerine geçer. Böylece Go altyapısı telefonda iki kez yer kaplamaz.
+func (p Paths) proxy(ctx context.Context, args ...string) *exec.Cmd {
+	return exec.CommandContext(ctx, filepath.Join(p.mod, "bin", "dnsguard"), append([]string{"proxy"}, args...)...)
+}
 
 // loadConfig okur; dosya yoksa ya da bozuksa güvenli varsayılana döner (koruma asla kapanmaz).
 func loadConfig(p Paths) (Config, error) {

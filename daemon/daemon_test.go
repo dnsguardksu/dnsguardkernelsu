@@ -1,4 +1,4 @@
-package main
+package guard
 
 import (
 	"fmt"
@@ -149,5 +149,123 @@ func TestGrace(t *testing.T) {
 	d.pid, d.state = 0, ProxyState{}
 	if d.desired(now) != ModeLocked {
 		t.Error("proxy ölünce hemen kilitlenmeli")
+	}
+}
+
+// fakeIptables, kuralları dosyada tutan sahte iptables araçları kurar. "busy" dosyası varken kural yüklenemez.
+func fakeIptables(t *testing.T) (busy func(bool), rules func() string) {
+	dir := t.TempDir()
+	tool := func(name, body string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\nD="+dir+"\n"+body+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, v := range []string{"iptables", "ip6tables"} {
+		tool(v+"-save", "cat $D/"+v+".rules 2>/dev/null; exit 0")
+		tool(v+"-restore", `[ -f $D/busy ] && { echo "Another app is currently holding the xtables lock" >&2; exit 4; }
+awk '/^[*:]/{print} /^-I /{sub(/^-I /,"-A "); sub(/ 1 -j/," -j"); print} /^-A /{print}' > $D/`+v+`.rules`)
+	}
+	tool("ip", "exit 0")
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	flag := filepath.Join(dir, "busy")
+	return func(on bool) {
+			if on {
+				os.WriteFile(flag, nil, 0o644)
+			} else {
+				os.Remove(flag)
+			}
+		}, func() string {
+			b, _ := os.ReadFile(filepath.Join(dir, "iptables.rules"))
+			return string(b)
+		}
+}
+
+// Kurallar bir kez yüklenemezse yeniden denenmeli; yoksa duraklatma bitse de şifresiz DNS çıkmaya devam ederdi.
+func TestFirewallRetry(t *testing.T) {
+	busy, rules := fakeIptables(t)
+	d := &Daemon{p: Paths{data: t.TempDir(), mod: t.TempDir()}, cfg: defaultConfig(), fw: newFirewall(), pid: 1, net: "192.168.1.5",
+		state: ProxyState{Usable: true, Healthy: true, Ready: true, Active: "quad9"}, downAt: map[string]time.Time{}, downSaid: map[string]bool{}}
+	codes := func() (out []string) {
+		for _, e := range d.events {
+			out = append(out, e.m.Code)
+		}
+		return
+	}
+	d.pause(5)
+	if d.mode != ModePaused || !d.fwOK {
+		t.Fatal(d.mode, d.fwErr)
+	}
+	busy(true)
+	d.resume()
+	if d.fwOK || strings.Contains(rules(), "--dport 53") {
+		t.Fatal("deneme başarısız olmalıydı")
+	}
+	if slices.Contains(codes(), "ev_open") {
+		t.Error("kurallar yokken 'koruma açık' olayı yazıldı")
+	}
+	for range 3 { // hâlâ meşgul: olay listesini doldurmasın
+		d.fwRetry = time.Time{}
+		d.reconcile(false)
+		d.tick(1)
+	}
+	if n := strings.Count(strings.Join(codes(), " "), "ev_fw_error"); n != 1 {
+		t.Errorf("%d hata olayı", n)
+	}
+	if wait := time.Until(d.fwRetry); wait < 10*time.Second || wait > time.Minute {
+		t.Errorf("denemeler seyrelmedi: %v", wait)
+	}
+	busy(false)
+	d.tick(1)
+	if d.fwOK {
+		t.Error("beklemeden denendi")
+	}
+	d.fwRetry = time.Now()
+	d.tick(1)
+	if !d.fwOK || !strings.Contains(rules(), "--dport 53 -j REDIRECT") {
+		t.Error("kurallar yerine gelmedi:", d.fwErr)
+	}
+	if c := codes(); !slices.Equal(c[len(c)-2:], []string{"ev_fw_back", "ev_open"}) {
+		t.Error(c)
+	}
+	busy(true) // kapatma da yeniden denenmeli
+	d.setOff(true)
+	busy(false)
+	d.fwRetry = time.Now()
+	d.tick(1)
+	if !d.fwOK || d.mode != ModeOff || strings.Contains(rules(), "-j dg_out") {
+		t.Error("kapatma tamamlanmadı", d.mode, d.fwErr)
+	}
+}
+
+// Go'nun saati telefon uyurken durur; duraklatma yine de zamanında bitmeli.
+func TestPauseClock(t *testing.T) {
+	real := uptime
+	defer func() { uptime = real }()
+	slept := time.Duration(0)
+	uptime = func() time.Duration { return real() + slept }
+	fakeIptables(t)
+	d := &Daemon{p: Paths{data: t.TempDir(), mod: t.TempDir()}, cfg: defaultConfig(), fw: newFirewall(), pid: 1, net: "x", state: ProxyState{Usable: true}}
+	if err := d.pause(5); err != nil || d.mode != ModePaused {
+		t.Fatal(err, d.mode)
+	}
+	if s := d.status(); s.PauseLeft < 295 || s.PauseLeft > 301 {
+		t.Error(s.PauseLeft)
+	}
+	slept = 4 * time.Minute
+	if d.reconcile(false); d.mode != ModePaused {
+		t.Error("erken bitti")
+	}
+	slept = 301 * time.Second
+	if d.reconcile(false); d.mode != ModeOpen || d.status().PauseLeft != 0 {
+		t.Error("uykuda geçen süre sayılmadı", d.mode)
+	}
+}
+
+// Çalışan süreç yokken değişen ayar, sonraki sürecin denetimini kapatmamalı.
+func TestRestartFlag(t *testing.T) {
+	d := &Daemon{cfg: defaultConfig(), off: true}
+	d.restartProxy()
+	if d.expected {
+		t.Error("beklenen bir kapanış yok")
 	}
 }
